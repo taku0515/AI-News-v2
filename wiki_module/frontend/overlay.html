@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>社内 Wiki</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet" href="/wiki/static/wiki.css">
+</head>
+<body>
+<div id="wiki-app">
+  <header class="wiki-header">
+    <div class="wiki-title">📚 社内 Wiki</div>
+    <div class="wiki-search-box">
+      <input type="text" id="wiki-search-input" placeholder="エンティティ検索 (人物・組織・製品・事件)..." autocomplete="off">
+      <div class="wiki-search-results" id="wiki-search-results"></div>
+    </div>
+    <div class="wiki-actions">
+      <button class="wiki-btn" id="wiki-btn-digest" onclick="openDigest()">📅 更新ダイジェスト</button>
+      <button class="wiki-btn primary" id="wiki-btn-backfill" onclick="triggerBackfill(this)">📥 取り込み</button>
+      <button class="wiki-btn" onclick="reloadEntities()">🔄 更新</button>
+    </div>
+  </header>
+  <div class="wiki-toolbar">
+    <span class="pill"><b id="stat-total">0</b>エンティティ</span>
+    <span class="pill"><b id="stat-links">0</b>リンク</span>
+    <span class="pill warn" id="stat-pending-pill" style="display:none"><b id="stat-pending">0</b>未取り込み</span>
+    <span class="pill" id="stat-backfill-pill" style="display:none">🔄 バックフィル中</span>
+  </div>
+  <div class="wiki-body">
+    <aside class="wiki-sidebar" id="wiki-sidebar"></aside>
+    <main class="wiki-main">
+      <div class="wiki-empty" id="wiki-empty">
+        <div class="wiki-empty-icon">📖</div>
+        <div>左のサイドバーからエンティティを選択<br>または上部で検索してください</div>
+      </div>
+      <div class="wiki-page" id="wiki-page" style="display:none"></div>
+    </main>
+    <aside class="wiki-right" id="wiki-right"></aside>
+  </div>
+</div>
+
+<!-- ダイジェスト・オーバーレイ -->
+<div id="digest-overlay">
+  <div class="digest-header">
+    <div class="digest-title">📅 Wiki 更新ダイジェスト</div>
+    <span class="digest-date" id="digest-date">—</span>
+    <button class="wiki-btn" onclick="regenerateDigest()">🔄 再生成</button>
+    <button class="wiki-btn close" onclick="closeDigest()">✕</button>
+  </div>
+  <div class="digest-body" id="digest-body"></div>
+</div>
+
+<script>
+  window.WIKI_CONFIG = {
+    enablePredictions: {{ 'true' if config.enable_predictions else 'false' }},
+    enableWebFetch: {{ 'true' if config.enable_web_fetch else 'false' }},
+    language: "{{ config.language }}"
+  };
+</script>
+<script src="/wiki/static/wiki.js"></script>
+</body>
+</html>

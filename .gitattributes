@@ -1,0 +1,9 @@
+# Windowsバッチファイルは必ずCRLFで保存（cmd.exeがCRLFを要求するため）
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# PowerShellもWindows前提なのでCRLFに統一
+*.ps1 text eol=crlf
+
+# シェルスクリプトはLF固定（Git Bash/WSL用）
+*.sh text eol=lf

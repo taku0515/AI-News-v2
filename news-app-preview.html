@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>AI News Curator — Preview</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@300;400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg:#0a0a0b;--bg2:#141416;--bg3:#1c1c1f;--bg4:#252528;
+  --text:#e8e6e3;--text2:#9a9894;--text3:#5c5a56;
+  --accent:#6ee7b7;--accent2:#34d399;--accent-dim:rgba(110,231,183,0.12);
+  --like:#60a5fa;--like-bg:rgba(96,165,250,0.12);
+  --dislike:#f87171;--dislike-bg:rgba(248,113,113,0.12);
+  --important:#fbbf24;--important-bg:rgba(251,191,36,0.1);
+  --dive:#a78bfa;--dive-bg:rgba(167,139,250,0.12);
+  --spec:#fb923c;--spec-bg:rgba(251,146,60,0.12);
+  --radius:14px;--radius-sm:8px;
+  --font:'Noto Sans JP',-apple-system,sans-serif;
+  --mono:'JetBrains Mono',monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:100vh;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+::-webkit-scrollbar{width:4px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:var(--bg4);border-radius:4px}
+.header{position:sticky;top:0;z-index:100;background:rgba(10,10,11,0.85);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-bottom:1px solid rgba(255,255,255,0.06);padding:12px 16px}
+.header-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;font-size:18px;letter-spacing:-0.5px}
+.logo-dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px rgba(110,231,183,0.4);animation:pulse 2s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.5}}
+.header-actions{display:flex;gap:8px;align-items:center}
+.icon-btn{width:36px;height:36px;border-radius:10px;background:var(--bg3);border:none;color:var(--text2);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all 0.2s;font-size:16px}
+.icon-btn:hover{background:var(--bg4);color:var(--text)}
+.lang-toggle{display:flex;background:var(--bg3);border-radius:8px;overflow:hidden;font-size:12px;font-weight:500}
+.lang-btn{padding:6px 12px;border:none;background:none;color:var(--text3);cursor:pointer;transition:all 0.2s;font-family:var(--font)}
+.lang-btn.active{background:var(--accent-dim);color:var(--accent)}
+.tabs{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{padding:6px 14px;border-radius:20px;border:none;background:var(--bg3);color:var(--text2);font-size:13px;font-family:var(--font);font-weight:400;white-space:nowrap;cursor:pointer;transition:all 0.2s}
+.tab.active{background:var(--accent-dim);color:var(--accent);font-weight:500}
+.main{padding:8px 12px 100px;max-width:640px;margin:0 auto}
+.stats-bar{display:flex;gap:12px;padding:12px 0;overflow-x:auto;scrollbar-width:none}
+.stats-bar::-webkit-scrollbar{display:none}
+.stat-chip{display:flex;align-items:center;gap:6px;padding:6px 12px;border-radius:20px;background:var(--bg2);font-size:12px;white-space:nowrap;color:var(--text2);border:1px solid rgba(255,255,255,0.04)}
+.stat-num{font-family:var(--mono);font-weight:500;color:var(--text)}
+.card{background:var(--bg2);border:1px solid rgba(255,255,255,0.04);border-radius:var(--radius);margin-bottom:10px;overflow:hidden;transition:transform 0.2s,border-color 0.2s}
+.card:active{transform:scale(0.99)}
+.card.important{border-left:3px solid var(--important)}
+.card.liked{border-left:3px solid var(--like)}
+.card-header{padding:14px 14px 0;display:flex;gap:10px;align-items:flex-start}
+.card-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+.card-source{font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-dim);padding:2px 8px;border-radius:4px}
+.card-category{font-size:11px;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px}
+.card-time{font-size:11px;color:var(--text3)}
+.card-title{font-size:15px;font-weight:500;line-height:1.5;padding:0 14px;margin-bottom:6px}
+.card-title a{color:var(--text);text-decoration:none}
+.card-title a:hover{color:var(--accent)}
+.card-summary{font-size:13px;line-height:1.7;color:var(--text2);padding:0 14px 10px}
+.card-scores{display:flex;gap:10px;padding:0 14px 8px;font-size:11px;font-family:var(--mono)}
+.score{display:flex;align-items:center;gap:4px}
+.score-bar{width:40px;height:4px;border-radius:2px;background:var(--bg4);overflow:hidden}
+.score-fill{height:100%;border-radius:2px;transition:width 0.8s ease}
+.score-relevance .score-fill{background:var(--accent)}
+.score-importance .score-fill{background:var(--important)}
+.important-badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:500;color:var(--important);background:var(--important-bg);padding:2px 8px;border-radius:4px}
+.card-actions{display:flex;border-top:1px solid rgba(255,255,255,0.04)}
+.action-btn{flex:1;padding:10px 8px;background:none;border:none;border-right:1px solid rgba(255,255,255,0.04);color:var(--text3);font-size:12px;font-family:var(--font);cursor:pointer;transition:all 0.2s;display:flex;align-items:center;justify-content:center;gap:5px}
+.action-btn:last-child{border-right:none}
+.action-btn:hover{background:rgba(255,255,255,0.03)}
+.action-btn.like-btn:hover,.action-btn.like-btn.active{color:var(--like);background:var(--like-bg)}
+.action-btn.dislike-btn:hover,.action-btn.dislike-btn.active{color:var(--dislike);background:var(--dislike-bg)}
+.action-btn.dive-btn:hover,.action-btn.dive-btn.active{color:var(--dive);background:var(--dive-bg)}
+.action-btn.spec-btn:hover,.action-btn.spec-btn.active{color:var(--spec);background:var(--spec-bg)}
+.expanded-panel{max-height:0;overflow:hidden;transition:max-height 0.4s ease;background:var(--bg3)}
+.expanded-panel.open{max-height:500px;overflow-y:auto}
+.panel-content{padding:14px;font-size:13px;line-height:1.8;color:var(--text2);white-space:pre-wrap}
+.panel-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;display:flex;align-items:center;gap:6px}
+.panel-label.dive{color:var(--dive)}.panel-label.spec{color:var(--spec)}
+.fetch-bar{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:90}
+.fetch-btn{padding:12px 28px;border-radius:50px;background:var(--accent);color:#0a0a0b;font-family:var(--font);font-size:14px;font-weight:700;border:none;cursor:pointer;box-shadow:0 4px 24px rgba(110,231,183,0.3);transition:all 0.2s;display:flex;align-items:center;gap:8px}
+.fetch-btn:hover{transform:translateY(-2px);box-shadow:0 6px 32px rgba(110,231,183,0.4)}
+.modal-overlay{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,0.6);backdrop-filter:blur(8px);display:none;align-items:flex-end;justify-content:center}
+.modal-overlay.open{display:flex}
+.modal{background:var(--bg2);border-radius:20px 20px 0 0;width:100%;max-width:640px;max-height:80vh;overflow-y:auto;padding:20px;animation:slideUp 0.3s ease}
+@keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
+.modal h2{font-size:18px;font-weight:700;margin-bottom:16px}
+.modal-close{float:right;background:var(--bg4);border:none;color:var(--text);width:32px;height:32px;border-radius:8px;cursor:pointer;font-size:16px}
+.form-group{margin-bottom:16px}
+.form-label{font-size:12px;font-weight:500;color:var(--text2);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;display:block}
+.form-input{width:100%;padding:10px 14px;border-radius:var(--radius-sm);background:var(--bg3);border:1px solid rgba(255,255,255,0.06);color:var(--text);font-family:var(--mono);font-size:14px;outline:none}
+.toast{position:fixed;top:20px;left:50%;transform:translateX(-50%);z-index:300;padding:10px 20px;border-radius:10px;background:var(--bg3);color:var(--text);font-size:13px;box-shadow:0 8px 32px rgba(0,0,0,0.4);opacity:0;transition:opacity 0.3s;pointer-events:none}
+.toast.show{opacity:1}
+</style>
+</head>
+<body>
+<header class="header">
+  <div class="header-top">
+    <div class="logo"><div class="logo-dot"></div><span>AI News</span></div>
+    <div class="header-actions">
+      <div class="lang-toggle">
+        <button class="lang-btn active" onclick="setLang(this,'ja')">JP</button>
+        <button class="lang-btn" onclick="setLang(this,'en')">EN</button>
+      </div>
+      <button class="icon-btn" onclick="toggleSettings()">⚙</button>
+    </div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" onclick="setTab(this)">すべて</button>
+    <button class="tab" onclick="setTab(this)">🔴 重要</button>
+    <button class="tab" onclick="setTab(this)">Tech / AI</button>
+    <button class="tab" onclick="setTab(this)">ビジネス</button>
+    <button class="tab" onclick="setTab(this)">👍 いいね済</button>
+  </div>
+</header>
+
+<div class="main">
+  <div class="stats-bar">
+    <div class="stat-chip">📰 <span class="stat-num">8</span> 記事</div>
+    <div class="stat-chip">🤖 <span class="stat-num">8</span> AI処理済</div>
+    <div class="stat-chip">👍 <span class="stat-num" id="like-count">0</span></div>
+    <div class="stat-chip">👎 <span class="stat-num" id="dislike-count">0</span></div>
+    <div class="stat-chip">⚡ <span class="stat-num">4</span> 重要</div>
+  </div>
+  <div id="articles"></div>
+</div>
+
+<div class="fetch-bar">
+  <button class="fetch-btn" onclick="simulateFetch()">
+    <span>📡</span><span id="fetch-label">ニュースを取得</span>
+  </button>
+</div>
+
+<div class="modal-overlay" id="settings-modal" onclick="if(event.target===this)toggleSettings()">
+  <div class="modal">
+    <button class="modal-close" onclick="toggleSettings()">✕</button>
+    <h2>⚙ 設定</h2>
+    <div class="form-group">
+      <label class="form-label">Ollama URL</label>
+      <input class="form-input" value="http://localhost:11434">
+    </div>
+    <div class="form-group">
+      <label class="form-label">Ollama Model</label>
+      <input class="form-input" value="llama3.1:8b">
+    </div>
+    <div class="form-group">
+      <label class="form-label">あなたの学習プロファイル</label>
+      <div style="font-size:13px;color:var(--text2);line-height:1.7;margin-top:8px">
+        <strong style="color:var(--like)">好みのキーワード:</strong><br>
+        <span id="liked-kw" style="font-size:12px;color:var(--text3)">フィードバックするとここに表示されます</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const articles=[
+  {id:'1',title:'OpenAI、GPT-5の開発状況を公開 ― マルチモーダル性能が大幅向上',summary:'OpenAIがGPT-5の進捗を発表。マルチモーダル処理能力が大幅に向上し、画像・音声・動画を統合的に処理可能に。業界への影響は大きい。',source:'ITmedia AI+',category:'tech',time:'1時間前',rel:92,imp:85,important:true,
+    dive:'【背景】OpenAIは2024年後半からGPT-5の開発を本格化。競合他社の追い上げを受け、マルチモーダル統合を最優先課題としていた。\n\n【影響】画像・音声・動画の統合処理は、医療診断支援、製造業の品質管理、クリエイティブ産業に革命的変化をもたらす可能性がある。\n\n【関連トピック】Google Gemini 2.0やAnthropicのClaudeシリーズとの性能競争が激化。各社がマルチモーダルAIの覇権を争っている。\n\n【注目ポイント】推論コストの削減が実現すれば、中小企業でもマルチモーダルAIの活用が現実的になる。',
+    spec:'【短期（1-3ヶ月）】GPT-5のベータ版が限定公開され、API利用者が急増。既存のGPT-4ベースのサービスがアップグレードラッシュに。\n\n【中期（3-12ヶ月）】マルチモーダルAIを前提とした新サービスが続々登場。特に医療画像診断、自動運転、ロボティクス分野で実用化が加速。\n\n【長期（1年以上）】AIが五感を統合的に処理できるようになり、人間とAIの協働の形が根本的に変化。新たな職種が生まれる一方、単純なデータ処理業務はさらに自動化される。\n\n【リスク】性能向上に伴い悪用リスクも増大。ディープフェイク生成の高度化や、プライバシー侵害への懸念が社会問題化する可能性。'},
+  {id:'2',title:'日銀、金融政策の修正を検討 ― 利上げ幅拡大の可能性',summary:'日銀が利上げ幅の拡大を検討中。従来の段階的アプローチから方針転換の兆し。円相場と株式市場への影響が注視される。',source:'日経ビジネス',category:'business',time:'4時間前',rel:70,imp:95,important:true,
+    dive:'【背景】日本のインフレ率が安定的に2%を超え、実質賃金の上昇も確認されたことから、日銀はより積極的な金融正常化に動く環境が整いつつある。\n\n【影響】住宅ローン金利の上昇、企業の設備投資計画への影響、円高進行による輸出企業の業績圧迫など、幅広い経済活動に波及する。\n\n【関連トピック】FRBの利下げ観測との金利差縮小が円高要因に。日米金利差の動向が為替市場の最大の注目点。',
+    spec:'【短期】円高が進行し1ドル=140円台に。輸出関連株が下落する一方、内需株・金融株が上昇。\n\n【中期】住宅ローン金利上昇で不動産市場が冷え込み。変動金利での借入者は返済額増加に直面。\n\n【長期】日本経済が「金利のある世界」に本格移行。貯蓄から投資へのシフトが加速し、資産運用の重要性が増す。\n\n【リスク】急激な利上げは景気後退を招く恐れ。特に中小企業の資金繰り悪化が懸念される。'},
+  {id:'3',title:'Google DeepMind、AIによる新素材発見で論文発表',summary:'Google DeepMindがAIを使い38万種の新結晶構造を発見。エネルギー技術やエレクトロニクスの材料開発が大きく加速する可能性がある。',source:'GIGAZINE',category:'tech',time:'7時間前',rel:88,imp:78,important:true},
+  {id:'4',title:'ソフトバンクG、AI投資ファンドを新設 ― 1兆円規模',summary:'ソフトバンクGが1兆円規模のAI特化ファンドを新設。生成AIスタートアップへの集中投資で、国内AI産業の活性化が期待される。',source:'東洋経済',category:'business',time:'10時間前',rel:82,imp:68,important:false},
+  {id:'5',title:'Anthropic、Claude 4.6をリリース ― コーディング能力が2倍に',summary:'Anthropicが Claude 4.6を発表。コーディング能力が2倍に向上し、長文理解やマルチステップ推論も改善。AIアシスタント市場の競争が激化。',source:'Publickey',category:'tech',time:'13時間前',rel:95,imp:72,important:false},
+  {id:'6',title:'半導体不足が再燃 ― AI需要急増で供給追いつかず',summary:'AI向け半導体の需要爆発で供給不足が再燃。NVIDIA GPU等の納期が長期化し、企業のAI投資計画に影響。価格上昇も懸念される。',source:'ダイヤモンド',category:'business',time:'16時間前',rel:80,imp:82,important:true},
+];
+
+let likeCount=0, dislikeCount=0;
+const feedbackState={}, panelState={};
+
+function render(){
+  const c=document.getElementById('articles');
+  c.innerHTML=articles.map(a=>{
+    const fb=feedbackState[a.id]||'';
+    const impCls=a.important?'important':'';
+    const fbCls=fb==='like'?'liked':fb==='dislike'?'disliked':'';
+    return `
+    <div class="card ${impCls} ${fbCls}" id="card-${a.id}">
+      <div class="card-header"><div style="flex:1"><div class="card-meta">
+        <span class="card-source">${a.source}</span>
+        <span class="card-category">${a.category==='tech'?'TECH':'BIZ'}</span>
+        ${a.important?'<span class="important-badge">⚡ 重要</span>':''}
+        <span class="card-time">${a.time}</span>
+      </div></div></div>
+      <div class="card-title"><a href="#">${a.title}</a></div>
+      <div class="card-summary">${a.summary}</div>
+      <div class="card-scores">
+        <div class="score score-relevance"><span style="color:var(--accent)">関心</span>
+          <div class="score-bar"><div class="score-fill" style="width:${a.rel}%"></div></div><span>${a.rel}</span></div>
+        <div class="score score-importance"><span style="color:var(--important)">重要</span>
+          <div class="score-bar"><div class="score-fill" style="width:${a.imp}%"></div></div><span>${a.imp}</span></div>
+      </div>
+      <div class="expanded-panel ${panelState[a.id]==='dive'?'open':''}" id="dive-${a.id}">
+        <div class="panel-content"><div class="panel-label dive">🔍 深堀り分析</div>
+        <div>${a.dive||'この記事の深堀り分析をAIが生成します...'}</div></div>
+      </div>
+      <div class="expanded-panel ${panelState[a.id]==='spec'?'open':''}" id="spec-${a.id}">
+        <div class="panel-content"><div class="panel-label spec">🔮 AI憶測</div>
+        <div>${a.spec||'この記事に基づくAIの憶測を生成します...'}</div></div>
+      </div>
+      <div class="card-actions">
+        <button class="action-btn like-btn ${fb==='like'?'active':''}" onclick="doFeedback('${a.id}','like')">👍 いいね</button>
+        <button class="action-btn dislike-btn ${fb==='dislike'?'active':''}" onclick="doFeedback('${a.id}','dislike')">👎 バッド</button>
+        <button class="action-btn dive-btn ${panelState[a.id]==='dive'?'active':''}" onclick="togglePanel('${a.id}','dive')">🔍 深堀り</button>
+        <button class="action-btn spec-btn ${panelState[a.id]==='spec'?'active':''}" onclick="togglePanel('${a.id}','spec')">🔮 憶測</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function doFeedback(id,type){
+  const prev=feedbackState[id];
+  if(prev===type){delete feedbackState[id];if(type==='like')likeCount--;else dislikeCount--;}
+  else{feedbackState[id]=type;if(type==='like'){likeCount++;if(prev==='dislike')dislikeCount--;}else{dislikeCount++;if(prev==='like')likeCount--;}}
+  document.getElementById('like-count').textContent=likeCount;
+  document.getElementById('dislike-count').textContent=dislikeCount;
+  showToast(type==='like'?'👍 フィードバック記録 — 学習に反映されます':'👎 フィードバック記録 — 学習に反映されます');
+  // Update liked keywords display
+  const liked=Object.keys(feedbackState).filter(k=>feedbackState[k]==='like');
+  if(liked.length){
+    const kws=liked.map(id=>articles.find(a=>a.id===id)).filter(Boolean).flatMap(a=>a.title.split(/[\s、・―]+/).filter(w=>w.length>2)).slice(0,8);
+    document.getElementById('liked-kw').innerHTML=kws.map(k=>`<span style="background:var(--like-bg);color:var(--like);padding:2px 8px;border-radius:4px;margin:2px;display:inline-block">${k}</span>`).join('');
+  }
+  render();
+}
+
+function togglePanel(id,type){
+  if(panelState[id]===type)delete panelState[id];
+  else panelState[id]=type;
+  render();
+}
+
+function setTab(el){document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));el.classList.add('active');showToast('フィルター適用');}
+function setLang(el,lang){document.querySelectorAll('.lang-btn').forEach(b=>b.classList.remove('active'));el.classList.add('active');showToast(lang==='ja'?'日本語に切替':'Switched to English');}
+function toggleSettings(){document.getElementById('settings-modal').classList.toggle('open');}
+function simulateFetch(){const btn=document.getElementById('fetch-label');btn.textContent='取得中...';setTimeout(()=>{btn.textContent='ニュースを取得';showToast('📡 6件取得、6件をAI処理完了');},1500);}
+function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
+render();
+</script>
+</body>
+</html>
