@@ -6,7 +6,7 @@ AI News Curator v4 — カテゴリ・ソース追加対応
 アクセス: http://localhost:5001
 """
 
-import sqlite3, json, re, hashlib, threading, time as _time, queue, secrets
+import sqlite3, json, re, hashlib, threading, time as _time, queue, secrets, struct
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, jsonify, request, Response, session, redirect
@@ -155,16 +155,29 @@ def init_db():
             conn.execute("ALTER TABLE wiki_entities ADD COLUMN web_fetched_at TEXT DEFAULT ''")
     except Exception as e:
         print(f"[Migration] wiki_entities columns: {e}")
+    # マイグレーション: articles に埋め込み・重複列を追加
+    try:
+        acols = {row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()}
+        if "embedding" not in acols:
+            conn.execute("ALTER TABLE articles ADD COLUMN embedding BLOB")           # float32ベクトル (struct)
+        if "dup_of" not in acols:
+            conn.execute("ALTER TABLE articles ADD COLUMN dup_of TEXT DEFAULT ''")    # 近似重複の代表記事id
+        if "personal_score" not in acols:
+            conn.execute("ALTER TABLE articles ADD COLUMN personal_score REAL DEFAULT 0")  # 好み類似度(0-100)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_dupof ON articles(dup_of)")
+    except Exception as e:
+        print(f"[Migration] articles columns: {e}")
     # User profile
     if not conn.execute("SELECT id FROM user_profile WHERE id=1").fetchone():
         conn.execute("INSERT INTO user_profile (id,preferences,feedback_history,updated_at) VALUES (1,?,'[]',?)",
             [json.dumps({"liked_keywords":{},"disliked_keywords":{},"liked_sources":{},"disliked_sources":{},"liked_categories":{"tech":5,"business":5}}), datetime.now().isoformat()])
     # Default settings
-    for k,v in {"language":"ja","ollama_url":"http://localhost:11434","ollama_model":"llama3.1:8b",
+    for k,v in {"language":"ja","ollama_url":"http://gb10:11434","ollama_model":"gemma4:26b",
                 "auto_fetch_enabled":"true","auto_fetch_interval":"30",
                 "auto_fetch_categories":json.dumps(["tech","business"]),
                 "auto_fetch_languages":json.dumps(["ja"]),"ai_process_limit":"50",
-                "wiki_enabled":"true","wiki_max_entities":"800"}.items():
+                "wiki_enabled":"true","wiki_max_entities":"800",
+                "embed_enabled":"true","embed_model":"nomic-embed-text","dup_threshold":"0.86"}.items():
         conn.execute("INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)",[k,v])
     # Auth: secret key (生成済みでなければ新規生成)
     if not conn.execute("SELECT value FROM settings WHERE key='secret_key'").fetchone():
@@ -215,17 +228,154 @@ def get_all_categories(conn=None):
 
 # ─── Ollama ────────────────────────────────────────────────────
 def ollama_generate(prompt, max_retries=2):
-    url = get_setting("ollama_url","http://localhost:11434")
-    model = get_setting("ollama_model","llama3.1:8b")
-    for attempt in range(max_retries):
+    # GB10(primary)優先 → 停止時はローカル(fallback)へ自動切替。
+    primary  = (get_setting("ollama_url","http://gb10:11434"), get_setting("ollama_model","gemma4:26b"))
+    fallback = (get_setting("ollama_fallback_url","http://localhost:11434"),
+                get_setting("ollama_fallback_model","llama3.1:8b"))
+    hosts = [primary] + ([fallback] if fallback != primary else [])
+    last = "[AI応答なし]"
+    for (url, model) in hosts:
+        for attempt in range(max_retries):
+            try:
+                payload = {"model": model, "prompt": prompt, "stream": False}
+                # gpt-oss / qwen3 系は reasoning(think)で可視出力が空/汚れるため抑制。
+                if "gpt-oss" in model or "qwen3" in model:
+                    payload["think"] = False
+                resp = requests.post(f"{url}/api/generate", json=payload, timeout=120)
+                if resp.status_code == 200: return resp.json().get("response","").strip()
+            except requests.exceptions.ConnectionError:
+                last = "[Ollama未接続] GB10・ローカルとも応答なし。ollama serve を確認してください"
+                break  # このホストは不通 → 次（フォールバック）へ
+            except Exception as e:
+                last = f"[AI処理エラー] {str(e)[:100]}"
+                if attempt == max_retries-1: break
+    return last
+
+# ─── Embeddings (意味ベクトル) ─────────────────────────────────
+def ollama_embed(text):
+    """Ollamaで埋め込みベクトルを取得。GB10優先→ローカルfallback。失敗時はNone。"""
+    if not text or not text.strip():
+        return None
+    model = get_setting("embed_model", "nomic-embed-text")
+    hosts = [get_setting("ollama_url", "http://gb10:11434"),
+             get_setting("ollama_fallback_url", "http://localhost:11434")]
+    seen = set()
+    for url in hosts:
+        if url in seen: continue
+        seen.add(url)
         try:
-            resp = requests.post(f"{url}/api/generate",json={"model":model,"prompt":prompt,"stream":False},timeout=120)
-            if resp.status_code == 200: return resp.json().get("response","").strip()
+            resp = requests.post(f"{url}/api/embeddings",
+                                 json={"model": model, "prompt": text[:2000]}, timeout=60)
+            if resp.status_code == 200:
+                vec = resp.json().get("embedding")
+                if vec: return [float(x) for x in vec]
         except requests.exceptions.ConnectionError:
-            return "[Ollama未接続] ollama serve を実行してください"
+            continue  # このホストは不通 → 次へ
         except Exception as e:
-            if attempt == max_retries-1: return f"[AI処理エラー] {str(e)[:100]}"
-    return "[AI応答なし]"
+            print(f"[Embed] {url}: {str(e)[:80]}")
+    return None
+
+def pack_vec(vec):
+    return struct.pack(f"{len(vec)}f", *vec) if vec else None
+
+def unpack_vec(blob):
+    if not blob: return None
+    return list(struct.unpack(f"{len(blob)//4}f", blob))
+
+def cosine(a, b):
+    if not a or not b or len(a) != len(b): return 0.0
+    dot = s1 = s2 = 0.0
+    for x, y in zip(a, b):
+        dot += x*y; s1 += x*x; s2 += y*y
+    if s1 == 0 or s2 == 0: return 0.0
+    return dot / ((s1**0.5)*(s2**0.5))
+
+def article_embed_text(title, ai_summary, summary=""):
+    return f"{title or ''}\n{(ai_summary or summary or '')[:800]}".strip()
+
+def store_embedding(conn, article_id, vec):
+    """埋め込みを保存し、近似重複検出＋好み補正を行う。"""
+    if not vec: return
+    conn.execute("UPDATE articles SET embedding=? WHERE id=?", [pack_vec(vec), article_id])
+    try:
+        detect_duplicate(conn, article_id, vec)
+    except Exception as e:
+        print(f"[Dedup] {article_id}: {str(e)[:80]}")
+    try:
+        apply_personalization_one(conn, article_id, vec)
+    except Exception as e:
+        print(f"[Personalize] {article_id}: {str(e)[:80]}")
+
+# ─── パーソナライズ (好み補正) ──────────────────────────────────
+def _centroid(conn, feedback, limit=200):
+    rows = conn.execute(
+        "SELECT embedding FROM articles WHERE feedback=? AND embedding IS NOT NULL "
+        "ORDER BY fetched_at DESC LIMIT ?", [feedback, limit]
+    ).fetchall()
+    vecs = [unpack_vec(r["embedding"]) for r in rows]
+    if not vecs: return None
+    n = len(vecs[0]); acc = [0.0]*n
+    for v in vecs:
+        for i in range(n): acc[i] += v[i]
+    return [x/len(vecs) for x in acc]
+
+def get_pref_vector(conn):
+    """好み(like)の重心から嫌い(dislike)の重心を差し引いた「嗜好ベクトル」。無ければNone。"""
+    lp = _centroid(conn, "like")
+    dp = _centroid(conn, "dislike")
+    if lp is None and dp is None: return None
+    if lp is None: return [-0.5*x for x in dp]
+    if dp is None: return lp
+    return [lp[i]-0.5*dp[i] for i in range(len(lp))]
+
+def _personal_from(vec, pref):
+    if not pref: return 0.0, 0.0
+    c = cosine(vec, pref)
+    return round((c+1)/2*100, 1), c*15.0   # (表示用0-100, 総合スコアへの加点±15)
+
+def apply_personalization_one(conn, article_id, vec, pref="__auto__"):
+    if pref == "__auto__": pref = get_pref_vector(conn)
+    row = conn.execute("SELECT relevance_score,importance_score FROM articles WHERE id=?", [article_id]).fetchone()
+    if not row: return
+    base = 0.6*(row["relevance_score"] or 0) + 0.4*(row["importance_score"] or 0)
+    personal, adj = _personal_from(vec, pref)
+    conn.execute("UPDATE articles SET personal_score=?, combined_score=? WHERE id=?",
+                 [personal, max(0.0, min(100.0, base+adj)), article_id])
+
+def recompute_personalization():
+    """全記事の combined_score を base(関心/重要) + 好み補正 で再計算する（冪等）。"""
+    conn = get_db()
+    pref = get_pref_vector(conn)
+    rows = conn.execute("SELECT id,relevance_score,importance_score,embedding FROM articles WHERE embedding IS NOT NULL").fetchall()
+    for r in rows:
+        base = 0.6*(r["relevance_score"] or 0) + 0.4*(r["importance_score"] or 0)
+        personal, adj = _personal_from(unpack_vec(r["embedding"]), pref)
+        conn.execute("UPDATE articles SET personal_score=?, combined_score=? WHERE id=?",
+                     [personal, max(0.0, min(100.0, base+adj)), r["id"]])
+    conn.commit(); conn.close()
+    return len(rows)
+
+def detect_duplicate(conn, article_id, vec):
+    """新記事のベクトルを既存の代表記事群と比較し、閾値以上なら dup_of を設定する。
+    同じ出来事を複数ソースが報じたケースを1つに集約するための土台。"""
+    thr = float(get_setting("dup_threshold", "0.86"))
+    row = conn.execute("SELECT language FROM articles WHERE id=?", [article_id]).fetchone()
+    if not row: return
+    lang = row["language"]
+    # 比較対象は「代表記事(dup_ofが空)・同言語・埋め込みあり・自分以外」の直近400件
+    cands = conn.execute(
+        "SELECT id, embedding FROM articles "
+        "WHERE id!=? AND language=? AND embedding IS NOT NULL "
+        "AND (dup_of IS NULL OR dup_of='') "
+        "ORDER BY fetched_at DESC LIMIT 400", [article_id, lang]
+    ).fetchall()
+    best_id, best = None, thr
+    for c in cands:
+        sim = cosine(vec, unpack_vec(c["embedding"]))
+        if sim >= best:
+            best, best_id = sim, c["id"]
+    if best_id:
+        conn.execute("UPDATE articles SET dup_of=? WHERE id=?", [best_id, article_id])
 
 def ai_summarize(title,content,language="ja"):
     if language=="ja": return ollama_generate(f"以下のニュース記事を3行以内で日本語で要約。重要ポイントを簡潔に。\n\nタイトル: {title}\n内容: {content[:1500]}\n\n要約:")
@@ -1004,6 +1154,7 @@ def process_unscored_articles(limit=10):
     ).fetchall()
     processed_ids = []
     success_count = 0
+    embed_enabled = get_setting("embed_enabled","true") == "true"
     for art in arts:
         ai_sum = ai_summarize(art["title"],art["summary"] or "",language)
         sc = ai_score_article(art["title"],ai_sum,prefs,language)
@@ -1015,6 +1166,13 @@ def process_unscored_articles(limit=10):
         if ai_sum and not ai_sum.startswith("["):
             processed_ids.append(art["id"])
             success_count += 1
+            # 埋め込み生成 + 近似重複検出 (失敗しても要約は失わない)
+            if embed_enabled:
+                try:
+                    vec = ollama_embed(article_embed_text(art["title"], ai_sum, art["summary"]))
+                    if vec: store_embedding(conn, art["id"], vec)
+                except Exception as e:
+                    print(f"[Embed] {art['id']}: {str(e)[:80]}")
     conn.commit(); conn.close()
     # Wiki取り込みは別パスで実行 (失敗しても要約・スコアは失わない)
     if get_setting("wiki_enabled","true") == "true":
@@ -1072,6 +1230,7 @@ def trigger_ai_processing():
         _ai_queue.put_nowait("fetch_done")
     except queue.Full:
         pass
+    trigger_embed_backfill()  # 既存記事の埋め込み未生成分も並行して埋める
 
 # ─── Wiki Backfill Queue (AI済み×Wiki未取り込み の記事用) ──────
 _wiki_backfill_queue = queue.Queue()
@@ -1119,6 +1278,86 @@ def trigger_wiki_backfill():
     """Wiki取り込みキューへシグナルを投入する"""
     try:
         _wiki_backfill_queue.put_nowait("trigger")
+    except queue.Full:
+        pass
+
+# ─── Embedding Backfill Queue (AI済み×埋め込み未生成 の記事用) ──
+_embed_queue = queue.Queue()
+embed_status = {"running": False, "processed_total": 0, "last_finished": None}
+
+def backfill_embeddings(limit=30):
+    """AI要約済みだが埋め込みが無い記事を小バッチで生成する。Ollama不通なら中断。"""
+    if get_setting("embed_enabled","true") != "true":
+        return 0
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT id,title,ai_summary,summary FROM articles "
+        "WHERE ai_summary IS NOT NULL AND ai_summary NOT LIKE '[%' AND embedding IS NULL "
+        "ORDER BY fetched_at DESC LIMIT ?", [limit]
+    ).fetchall()
+    n = 0
+    for r in rows:
+        vec = ollama_embed(article_embed_text(r["title"], r["ai_summary"], r["summary"]))
+        if vec:
+            store_embedding(conn, r["id"], vec); n += 1
+        else:
+            break  # 埋め込み取得失敗 (Ollama不通の可能性) → 暴走防止のため中断
+    conn.commit(); conn.close()
+    return n
+
+def embed_backfill_worker_loop():
+    while True:
+        try:
+            _embed_queue.get(timeout=5)
+            embed_status["running"] = True
+            while True:
+                n = backfill_embeddings(30)
+                if n == 0: break
+                embed_status["processed_total"] += n
+            embed_status["running"] = False
+            embed_status["last_finished"] = datetime.now().isoformat()
+        except queue.Empty:
+            pass
+        except Exception as e:
+            print(f"[EmbedBackfill Error] {e}")
+            embed_status["running"] = False
+
+threading.Thread(target=embed_backfill_worker_loop, daemon=True).start()
+
+def trigger_embed_backfill():
+    try:
+        _embed_queue.put_nowait("trigger")
+    except queue.Full:
+        pass
+
+# ─── Personalization Recompute Queue ─────────────────────────
+_pers_queue = queue.Queue()
+pers_status = {"running": False, "last_finished": None, "count": 0}
+
+def pers_worker_loop():
+    while True:
+        try:
+            _pers_queue.get(timeout=5)
+            # 直後に溜まったシグナルはまとめて1回にする（デバウンス）
+            try:
+                while True: _pers_queue.get_nowait()
+            except queue.Empty:
+                pass
+            pers_status["running"] = True
+            pers_status["count"] = recompute_personalization()
+            pers_status["running"] = False
+            pers_status["last_finished"] = datetime.now().isoformat()
+        except queue.Empty:
+            pass
+        except Exception as e:
+            print(f"[Personalize Error] {e}")
+            pers_status["running"] = False
+
+threading.Thread(target=pers_worker_loop, daemon=True).start()
+
+def trigger_personalize():
+    try:
+        _pers_queue.put_nowait("go")
     except queue.Full:
         pass
 
@@ -1271,6 +1510,33 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:1
 .score-fill{height:100%;border-radius:2px;transition:width 0.5s}
 .score-relevance .score-fill{background:var(--accent)}.score-importance .score-fill{background:var(--important)}
 .important-badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:500;color:var(--important);background:var(--important-bg);padding:2px 8px;border-radius:4px}
+.dup-badge{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:500;color:var(--like);background:var(--like-bg);padding:2px 8px;border-radius:4px;cursor:default}
+/* ── 意味検索バー ── */
+.search-bar{display:flex;align-items:center;gap:8px;margin:0 0 12px;padding:2px 12px;background:linear-gradient(160deg,var(--bg3),var(--bg2));border:1px solid var(--metal-border);border-radius:var(--radius);box-shadow:inset 0 1px 0 rgba(190,205,215,0.05);transition:border-color 0.18s}
+.search-bar:focus-within{border-color:rgba(150,178,190,0.35)}
+.search-ico{color:var(--text3);font-size:14px}
+.search-input{flex:1;background:transparent;border:none;outline:none;color:var(--text);font-family:var(--font);font-size:14px;padding:11px 0}
+.search-input::placeholder{color:var(--text3)}
+.search-input::-webkit-search-cancel-button{display:none}
+.search-clear{background:none;border:none;color:var(--text3);cursor:pointer;font-size:14px;padding:4px 6px;border-radius:6px}
+.search-clear:hover{color:var(--text);background:rgba(150,178,190,0.1)}
+.search-result-head{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text2);font-family:var(--mono);margin:0 2px 10px}
+.search-sim{font-size:10px;font-family:var(--mono);color:var(--accent);background:var(--accent-dim);padding:1px 6px;border-radius:4px;flex:0 0 auto}
+.rel-item{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid rgba(150,178,194,0.08);font-size:13px;line-height:1.4}
+.rel-item:last-child{border-bottom:none}
+.rel-item a{color:var(--text);text-decoration:none;flex:1}
+.rel-item a:hover{color:var(--accent)}
+.rel-src{font-size:10px;color:var(--text3);flex:0 0 auto}
+/* ── Trends strip (急上昇トピック) ── */
+.trends-strip{margin:0 0 12px;padding:10px 12px;background:linear-gradient(160deg,var(--bg3),var(--bg2));border:1px solid var(--metal-border);border-radius:var(--radius);box-shadow:inset 0 1px 0 rgba(190,205,215,0.05)}
+.trends-head{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;color:var(--accent);font-family:var(--mono);letter-spacing:0.4px;margin-bottom:9px}
+.trends-row{display:flex;gap:8px;overflow-x:auto;padding-bottom:3px;scrollbar-width:thin}
+.trend-chip{flex:0 0 auto;display:flex;flex-direction:column;gap:3px;min-width:132px;max-width:200px;padding:8px 11px;border-radius:10px;background:rgba(140,170,185,0.06);border:1px solid var(--metal-border);cursor:pointer;transition:all 0.18s}
+.trend-chip:hover{background:rgba(140,170,185,0.13);border-color:rgba(150,178,190,0.3);transform:translateY(-1px)}
+.trend-name{font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trend-meta{display:flex;align-items:center;gap:6px;font-size:10.5px;font-family:var(--mono);color:var(--text3)}
+.trend-up{color:var(--like);font-weight:600}
+.trend-new{color:var(--important);font-weight:600}
 .card-actions{display:flex;border-top:1px solid rgba(150,178,194,0.1)}
 .action-btn{flex:1;padding:10px 8px;background:none;border:none;border-right:1px solid rgba(150,178,194,0.1);color:var(--text3);font-size:12px;font-family:var(--font);cursor:pointer;transition:all 0.2s;display:flex;align-items:center;justify-content:center;gap:5px}
 .action-btn:last-child{border-right:none}.action-btn:hover{background:rgba(255,255,255,0.03)}
@@ -1350,10 +1616,10 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:1
 .graph-tab.active{background:linear-gradient(145deg,rgba(150,178,190,0.25),rgba(130,164,178,0.12));color:var(--accent);box-shadow:inset 0 1px 0 rgba(190,205,215,0.1)}
 @media(max-width:900px){.graph-controls{flex-wrap:wrap;gap:6px}.graph-tab{padding:3px 7px;font-size:10px}}
 .graph-legend{position:absolute;bottom:16px;left:16px;z-index:10;display:flex;flex-direction:column;gap:6px;pointer-events:none}
-.legend-item{display:flex;align-items:center;gap:6px;font-size:11px;color:rgba(255,255,255,0.5);font-family:var(--mono)}
-.legend-dot{width:10px;height:10px;border-radius:50%;box-shadow:0 0 8px currentColor}
+.legend-item{display:flex;align-items:center;gap:6px;font-size:11px;color:rgba(170,186,200,0.6);font-family:var(--mono)}
+.legend-dot{width:10px;height:10px;border-radius:50%}
 .graph-tooltip{position:absolute;background:rgba(9,11,15,0.95);border:1px solid rgba(140,170,185,0.3);border-radius:8px;padding:8px 12px;font-size:12px;color:var(--text);max-width:280px;pointer-events:none;z-index:20;display:none;line-height:1.5}
-.graph-stats{position:absolute;top:52px;right:16px;z-index:10;font-size:11px;color:rgba(140,170,185,0.5);font-family:var(--mono);text-align:right;line-height:1.8;pointer-events:none}
+.graph-stats{position:absolute;top:52px;right:16px;z-index:10;font-size:11px;color:rgba(140,170,185,0.55);font-family:var(--mono);text-align:right;line-height:1.8;pointer-events:none}
 .graph-loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:var(--accent);font-family:var(--mono);font-size:14px}
 .graph-loading-ring{width:40px;height:40px;border:2px solid rgba(140,170,185,0.2);border-top-color:var(--accent);border-radius:50%;animation:spin 0.8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -1394,7 +1660,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:1
       </div>
       <button class="icon-btn" onclick="openBriefing()" title="今日のブリーフィング (秘書からの朝の報告)" style="padding:5px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;font-size:16px">📰</button>
       <button class="icon-btn" onclick="openWiki()" title="LLM Wiki (エンティティ百科事典)" style="padding:5px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;font-size:16px">📚</button>
-      <button class="icon-btn graph-icon-btn" onclick="openGraph()" title="3Dネットワーク図" style="padding:5px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;">
+      <button class="icon-btn graph-icon-btn" onclick="openGraph()" title="ナレッジネットワーク図 (2D/3D)" style="padding:5px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;">
         <svg width="22" height="22" viewBox="0 0 22 22" fill="none" xmlns="http://www.w3.org/2000/svg">
           <!-- edges -->
           <line x1="11" y1="4" x2="18" y2="10" stroke="#8ab0be" stroke-width="0.9" stroke-opacity="0.6"/>
@@ -1436,7 +1702,16 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:1
   </div>
 </header>
 <div class="main">
+  <div class="search-bar">
+    <span class="search-ico">&#128269;</span>
+    <input id="search-input" class="search-input" type="search" placeholder="意味で検索（例: 半導体の輸出規制の影響）" autocomplete="off">
+    <button class="search-clear" id="search-clear" onclick="clearSearch()" style="display:none">&#10005;</button>
+  </div>
   <div class="stats-bar" id="stats-bar"></div>
+  <div class="trends-strip" id="trends-strip" style="display:none">
+    <div class="trends-head">&#128200; 急上昇トピック <span style="color:var(--text3);font-weight:400">— 直近の兆し</span></div>
+    <div class="trends-row" id="trends-row"></div>
+  </div>
   <div id="articles-container"></div>
   <div class="empty-state" id="empty-state" style="display:none">
     <div class="empty-icon">&#128225;</div>
@@ -1544,7 +1819,7 @@ function buildTabs(){
   html+=`<button class="tab ${currentFilter==='liked'?'active':''}" data-filter="liked" onclick="setFilter('liked')">&#128077; いいね済</button>`;
   t.innerHTML=html;
 }
-function setLanguage(lang){currentLanguage=lang;document.querySelectorAll('.lang-btn').forEach(b=>b.classList.toggle('active',b.dataset.lang===lang));document.getElementById('fetch-label').textContent=lang==='ja'?'ニュースを取得':'Fetch News';loadArticles()}
+function setLanguage(lang){currentLanguage=lang;document.querySelectorAll('.lang-btn').forEach(b=>b.classList.toggle('active',b.dataset.lang===lang));document.getElementById('fetch-label').textContent=lang==='ja'?'ニュースを取得':'Fetch News';loadArticles();loadTrends()}
 function setFilter(f){
   const catIds=allCategories.map(c=>c.id);
   if(catIds.includes(f)){currentCategory=f;currentFilter='all'}
@@ -1557,6 +1832,7 @@ document.addEventListener('click',e=>{if(!e.target.closest('.sort-wrap'))documen
 
 let lastArticleIds='';
 async function loadArticles(showLoading=true){
+  if(typeof searchMode!=='undefined'&&searchMode)return; // 検索表示中は自動更新で上書きしない
   const c=document.getElementById('articles-container'),em=document.getElementById('empty-state');
   if(showLoading)c.innerHTML=Array(3).fill(0).map(()=>'<div class="card"><div class="shimmer"></div></div>').join('');
   const p=new URLSearchParams({language:currentLanguage,category:currentCategory,filter:currentFilter,sort:currentSort,page:currentPage,per_page:10});
@@ -1600,6 +1876,7 @@ function renderCard(a){
       <span class="card-source">${escHtml(a.source||'')}</span><span class="card-category">${escHtml(catLabel)}</span>
       ${isI?'<span class="important-badge">\u26A1 重要</span>':''}
       <span class="card-time">${a.published?formatTimeAgo(a.published):''}</span>
+      ${a.dup_count?`<span class="dup-badge" title="${escHtml((a.dup_sources||[]).join(' / '))}">\u{1F5C2} +${a.dup_count} 他ソース</span>`:''}
     </div></div>
     <div class="card-title"><a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title)}</a></div>
     <div class="card-summary">${escHtml((a.ai_summary&&!a.ai_summary.startsWith('['))?a.ai_summary:a.summary||'')}</div>
@@ -1607,15 +1884,38 @@ function renderCard(a){
     <div class="card-scores">
       <div class="score score-relevance"><span style="color:var(--accent)">関心</span><div class="score-bar"><div class="score-fill" style="width:${r}%"></div></div><span>${r}</span></div>
       <div class="score score-importance"><span style="color:var(--important)">重要</span><div class="score-bar"><div class="score-fill" style="width:${im}%"></div></div><span>${im}</span></div>
+      ${a.personal_score?`<div class="score" title="あなたの好み(いいね/バッド)への近さ"><span style="color:var(--like)">推し</span><div class="score-bar"><div class="score-fill" style="width:${Math.round(a.personal_score)}%;background:var(--like)"></div></div><span>${Math.round(a.personal_score)}</span></div>`:''}
     </div>
     <div class="expanded-panel" id="dive-${a.id}"><div class="panel-content"><div class="panel-label dive">\u{1F50D} 深堀り分析</div><div id="dive-text-${a.id}">${a.deep_dive?escHtml(a.deep_dive):''}</div></div></div>
     <div class="expanded-panel" id="spec-${a.id}"><div class="panel-content"><div class="panel-label spec">\u{1F52E} AI憶測</div><div id="spec-text-${a.id}">${a.speculation?escHtml(a.speculation):''}</div></div></div>
+    <div class="expanded-panel" id="rel-${a.id}"><div class="panel-content"><div class="panel-label" style="color:var(--like)">\u{1F517} 関連記事</div><div id="rel-text-${a.id}"></div></div></div>
     <div class="card-actions">
       <button class="action-btn like-btn ${fb==='like'?'active':''}" onclick="feedback('${a.id}','like')">\u{1F44D} いいね</button>
       <button class="action-btn dislike-btn ${fb==='dislike'?'active':''}" onclick="feedback('${a.id}','dislike')">\u{1F44E} バッド</button>
       <button class="action-btn dive-btn" onclick="deepDive('${a.id}')">\u{1F50D} 深堀り</button>
       <button class="action-btn spec-btn" onclick="speculate('${a.id}')">\u{1F52E} 憶測</button>
+      <button class="action-btn" onclick="showRelated('${a.id}')" style="color:var(--like)">\u{1F517} 関連</button>
     </div></div>`;
+}
+async function showRelated(id){
+  const p=document.getElementById('rel-'+id),t=document.getElementById('rel-text-'+id);
+  if(p.classList.contains('open')){p.classList.remove('open');return;}
+  document.querySelectorAll('.expanded-panel.open').forEach(x=>x.classList.remove('open'));
+  p.classList.add('open');
+  if(t.dataset.loaded){return;}
+  t.innerHTML='<div class="panel-loading"><div class="spinner"></div>関連を検索中...</div>';
+  try{
+    const d=await api('/api/related?id='+encodeURIComponent(id));
+    const arts=d.articles||[];
+    if(d.error){t.innerHTML=`<span style="color:var(--text3)">${escHtml(d.error)}</span>`;return;}
+    if(!arts.length){t.innerHTML='<span style="color:var(--text3)">意味的に近い記事は見つかりませんでした</span>';return;}
+    t.innerHTML=arts.map(a=>`<div class="rel-item">
+      <span class="search-sim">${Math.round((a.similarity||0)*100)}%</span>
+      <a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title)}</a>
+      <span class="rel-src">${escHtml(a.source||'')}</span>
+    </div>`).join('');
+    t.dataset.loaded='1';
+  }catch(e){t.innerHTML='<span style="color:var(--dislike)">エラー: '+escHtml(e.message)+'</span>';}
 }
 async function feedback(id,type){
   const c=document.getElementById('card-'+id);if(!c)return;
@@ -1639,6 +1939,60 @@ async function deepDive(id){const p=document.getElementById('dive-'+id),t=docume
 async function speculate(id){const p=document.getElementById('spec-'+id),t=document.getElementById('spec-text-'+id);if(p.classList.contains('open')){p.classList.remove('open');return}document.querySelectorAll('.expanded-panel.open').forEach(x=>x.classList.remove('open'));p.classList.add('open');if(t.textContent.trim())return;t.innerHTML='<div class="panel-loading"><div class="spinner"></div>AIが憶測中...</div>';const d=await api('/api/speculate',{method:'POST',body:{article_id:id}});t.textContent=d.speculation||'エラー'}
 async function fetchNews(){const b=document.getElementById('fetch-btn'),l=document.getElementById('fetch-label');b.disabled=true;l.textContent='取得中...';try{const d=await api('/api/fetch',{method:'POST',body:{language:currentLanguage}});toast(`${d.new_articles}件取得、${d.processed}件AI処理`);loadArticles();loadStats()}catch(e){toast('エラー: '+e.message)}finally{b.disabled=false;l.textContent=currentLanguage==='ja'?'ニュースを取得':'Fetch News'}}
 async function loadStats(){const d=await api('/api/stats');const sc=await api('/api/scheduler');const dot=document.getElementById('auto-dot');dot.classList.toggle('off',!sc.running);const al=sc.running?`\u{1F504} ${sc.last_result||'待機中'}`:`\u23F8 OFF`;document.getElementById('stats-bar').innerHTML=`<div class="stat-chip">\u{1F4F0} <span class="stat-num">${d.total}</span> 記事</div><div class="stat-chip">\u{1F916} <span class="stat-num">${d.processed}</span> AI済</div><div class="stat-chip">\u{1F44D} <span class="stat-num">${d.liked}</span></div><div class="stat-chip">\u{1F44E} <span class="stat-num">${d.disliked}</span></div><div class="stat-chip">\u26A1 <span class="stat-num">${d.important}</span> 重要</div><div class="stat-chip auto-chip ${sc.running?'on':''}" title="${al}" onclick="openSettings();showStab('auto',document.querySelectorAll('.stab')[1])">${al}</div>`}
+
+async function loadTrends(){
+  try{
+    const d=await api(`/api/trends?language=${currentLanguage}&days=3&limit=12`);
+    const strip=document.getElementById('trends-strip'), row=document.getElementById('trends-row');
+    const ts=(d&&d.trends)||[];
+    if(!ts.length){strip.style.display='none';return;}
+    row.innerHTML=ts.map(t=>{
+      const tag=t.emerging?'<span class="trend-new">NEW</span>':`<span class="trend-up">↑${t.delta>0?'+'+t.delta:t.delta}</span>`;
+      const arts=(t.articles||[]).map(a=>escHtml(a.title)).join('\n');
+      return `<div class="trend-chip" title="${escHtml(arts)}" onclick="openWiki('${escHtml(t.id)}')">
+        <div class="trend-name">${escHtml(t.name)}</div>
+        <div class="trend-meta">${tag}<span>直近 ${t.recent}件</span></div>
+      </div>`;
+    }).join('');
+    strip.style.display='';
+  }catch(e){/* トレンドは補助表示なので失敗しても無視 */}
+}
+
+// === 意味検索 ===
+let searchMode=false;
+async function runSearch(){
+  const q=document.getElementById('search-input').value.trim();
+  if(!q){clearSearch();return;}
+  searchMode=true;
+  document.getElementById('search-clear').style.display='';
+  const c=document.getElementById('articles-container');
+  const pager=document.getElementById('pager'); if(pager)pager.style.display='none';
+  document.getElementById('empty-state').style.display='none';
+  document.getElementById('trends-strip').style.display='none';
+  c.innerHTML=Array(3).fill(0).map(()=>'<div class="card"><div class="shimmer"></div></div>').join('');
+  try{
+    const d=await api(`/api/search?language=${currentLanguage}&q=${encodeURIComponent(q)}`);
+    const arts=d.articles||[];
+    if(d.error){c.innerHTML=`<div class="search-result-head">${escHtml(d.error)}</div>`;return;}
+    if(!arts.length){c.innerHTML=`<div class="search-result-head">「${escHtml(q)}」に一致する記事はありません</div>`;return;}
+    const head=`<div class="search-result-head">\u{1F50D} 「${escHtml(q)}」の意味検索結果 · ${arts.length}件</div>`;
+    c.innerHTML=head+arts.map(a=>renderCard(a)).join('');
+  }catch(e){c.innerHTML=`<div class="search-result-head">検索エラー: ${escHtml(e.message)}</div>`;}
+}
+function clearSearch(){
+  searchMode=false;
+  document.getElementById('search-input').value='';
+  document.getElementById('search-clear').style.display='none';
+  const pager=document.getElementById('pager'); if(pager)pager.style.display='';
+  currentPage=1;loadArticles();loadTrends();
+}
+(function initSearch(){
+  const el=document.getElementById('search-input');
+  if(!el)return;
+  let t=null;
+  el.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();runSearch();}});
+  el.addEventListener('input',()=>{ if(!el.value.trim()&&searchMode){clearSearch();return;} });
+})();
 
 // === Settings ===
 function showStab(id,el){document.querySelectorAll('.stab-panel').forEach(p=>p.classList.remove('active'));document.querySelectorAll('.stab').forEach(s=>s.classList.remove('active'));document.getElementById('stab-'+id).classList.add('active');if(el)el.classList.add('active');const sr=document.getElementById('settings-save-row');if(sr)sr.style.display=id==='security'?'none':'';}
@@ -1739,9 +2093,9 @@ async function delSource(id){
 }
 
 // Init
-loadCategories().then(()=>{loadArticles();loadStats()});
+loadCategories().then(()=>{loadArticles();loadStats();loadTrends()});
 document.getElementById('settings-modal').addEventListener('click',e=>{if(e.target===e.currentTarget)closeSettings()});
-setInterval(()=>{loadArticles(false);loadStats()},120000);
+setInterval(()=>{loadArticles(false);loadStats();loadTrends()},120000);
 </script>
 
 <!-- Chat Float Button -->
@@ -1768,11 +2122,16 @@ setInterval(()=>{loadArticles(false);loadStats()},120000);
 <div id="graph-overlay">
   <div id="graph-container">
     <div class="graph-header">
-      <span class="graph-title">&#11835; KNOWLEDGE NETWORK — 3D</span>
+      <span class="graph-title">&#11835; KNOWLEDGE NETWORK</span>
       <div class="graph-controls">
         <select id="graph-lang-sel" class="graph-ctrl-btn" style="appearance:none;cursor:pointer" onchange="reloadGraph()">
           <option value="ja">JP</option><option value="en">EN</option>
         </select>
+        <!-- 2D/3D 切替 -->
+        <div class="graph-tabs" id="graph-mode-tabs">
+          <button class="graph-tab" data-mode="2d" onclick="setGraphMode('2d')">2D</button>
+          <button class="graph-tab active" data-mode="3d" onclick="setGraphMode('3d')">3D</button>
+        </div>
         <!-- 軸タブ -->
         <div class="graph-tabs" id="graph-axis-tabs">
           <button class="graph-tab active" data-axis="relevance" onclick="setGraphAxis('relevance')">関心度</button>
@@ -1785,11 +2144,11 @@ setInterval(()=>{loadArticles(false);loadStats()},120000);
         </div>
         <!-- TOP-N -->
         <div class="graph-tabs" id="graph-top-tabs">
-          <button class="graph-tab" data-top="3" onclick="setGraphTop(3)">3</button>
-          <button class="graph-tab active" data-top="5" onclick="setGraphTop(5)">5</button>
           <button class="graph-tab" data-top="10" onclick="setGraphTop(10)">10</button>
-          <button class="graph-tab" data-top="15" onclick="setGraphTop(15)">15</button>
+          <button class="graph-tab active" data-top="15" onclick="setGraphTop(15)">15</button>
+          <button class="graph-tab" data-top="30" onclick="setGraphTop(30)">30</button>
         </div>
+        <button class="graph-ctrl-btn" id="graph-catbg-btn" onclick="toggleCatBg()" title="トピック(ハブ)ごとに背面を色分けして島状に表示">🎨 トピック背景</button>
         <button class="graph-ctrl-btn" onclick="gZoomFit()">全体表示</button>
         <button class="graph-ctrl-btn" id="graph-reset-btn" onclick="gClosePanel()" style="display:none">← 戻る</button>
         <button class="graph-ctrl-btn close" onclick="closeGraph()">✕ 閉じる</button>
@@ -1797,12 +2156,11 @@ setInterval(()=>{loadArticles(false);loadStats()},120000);
     </div>
     <div class="graph-stats" id="graph-stats"></div>
     <div class="graph-legend">
-      <div class="legend-item"><div class="legend-dot" style="background:#8ab0be;color:#8ab0be"></div>Tech / AI</div>
-      <div class="legend-item"><div class="legend-dot" style="background:#b06cf0;color:#b06cf0"></div>ビジネス / 経済</div>
-      <div class="legend-item"><div class="legend-dot" style="background:#8b9dc9;color:#8b9dc9"></div>その他</div>
-      <div class="legend-item" style="margin-top:4px"><div style="width:14px;height:14px;border-radius:50%;background:#8ab0be;border:1.5px solid #fff"></div>ハブ (TOP)</div>
-      <div class="legend-item"><div style="width:24px;height:2px;background:rgba(140,170,185,0.6);border-radius:1px"></div>関連</div>
-      <div class="legend-item"><div style="width:24px;height:0;border-top:2px dashed rgba(176,140,232,0.7)"></div>ハブ間リンク</div>
+      <div class="legend-item"><div style="width:8px;height:8px;border-radius:50%;background:#9aa6c4;border:1px solid rgba(8,11,16,0.5)"></div>関連記事</div>
+      <div class="legend-item"><div style="width:15px;height:15px;border-radius:50%;background:#7f8cc0;border:1px solid rgba(8,11,16,0.5)"></div>トピック (ハブ)</div>
+      <div class="legend-item"><div style="width:22px;height:1px;background:rgba(150,170,190,0.7)"></div>関連リンク</div>
+      <div class="legend-item">色 = トピックごとの島</div>
+      <div class="legend-item" style="opacity:0.75">ホバーでつながり強調</div>
     </div>
     <div class="graph-tooltip" id="graph-tooltip"></div>
     <div class="graph-loading" id="graph-loading"><div class="graph-loading-ring"></div>ネットワークを構築中...</div>
@@ -1813,26 +2171,60 @@ setInterval(()=>{loadArticles(false);loadStats()},120000);
 </div>
 
 <script>
-// ── 独自3Dグラフレンダラー (Canvas2D + 透視投影) ──
+// ── ナレッジグラフ・レンダラー (Canvas2D / 2D・3D両対応, トピック=ハブ単位で色分け) ──
 const CAT_COLOR={'tech':'#8ab0be','business':'#b06cf0'};
 function catColor(c){return CAT_COLOR[c]||'#8b9dc9'}
+const CAT_LABEL={'tech':'Tech / AI','business':'ビジネス / 経済','other':'その他'};
+function catLabel(c){return CAT_LABEL[c]||(c||'その他');}
+// ハブ(トピック)ごとの識別色: 彩度を落とした大人っぽいくすみ配色 (ダーク背景で調和)
+const HUB_PALETTE=['#7fa0c0','#cf9b86','#84b5a0','#b29ac4','#c9b079','#7eaeb8','#c48a9e','#9aae7e','#8f93c4','#caa06f','#6fb39b','#bb8fb0','#a6b0bd','#c0907a'];
+const G_BG_TOP='#0e141d', G_BG_BOT='#070a0e'; // アプリのダークテーマに合わせた背景
+// node.id → 所属クラスタ(ハブ)id
+function gClusterId(n){return n.kind==='hub'?n.id:(n.hub_id||n.id);}
+let gClusterColorMap={};   // hubId → 色
+let gHubTitleMap={};       // hubId → 短縮タイトル
+function gNodeColor(n){return gClusterColorMap[gClusterId(n)]||'#8b9dc9';}
+function gShortTitle(t,len){t=(t||'').replace(/^\[[^\]]*\]\s*/,'').replace(/[「」『』]/g,'');return t.length>len?t.slice(0,len)+'…':t;}
+// ハブごとの色・ラベルを構築 (buildGraphから呼ぶ)
+function gBuildClusters(hubs){
+  gClusterColorMap={};gHubTitleMap={};
+  hubs.forEach((h,i)=>{
+    gClusterColorMap[h.id]=HUB_PALETTE[i%HUB_PALETTE.length];
+    gHubTitleMap[h.id]=gShortTitle(h.title,14);
+  });
+}
 
 let gCanvas=null,gCtx=null,gAnimId=null;
 let gNodes=[],gLinks=[],gNodeMap={};
-let gRotX=0.25,gRotY=0,gZoom=1;
-let gDragging=false,gLastMX=0,gLastMY=0;
-let gAutoRotate=true,gHovered=null,gParts=[];
+let gDeg={},gAdj={};          // 次数・隣接マップ (ノードサイズと隣接ハイライト用)
+let gMode='3d';              // '2d' | '3d'
+let gRotX=0.3,gRotY=0,gZoom=1;
+let gPanX=0,gPanY=0;         // 2Dモードのパン量 (ワールド座標)
+let gDragging=false,gLastMX=0,gLastMY=0,gMoved=false;
+let gAutoRotate=true,gHovered=null;
 let gSelectedNode=null;
-let gReleasingNode=null;
-let gSphereOff={x:0,y:0}; // buildGraphで設定される中心オフセット
+let gDimLerp=0;              // フォーカス時の減光遷移 0..1 (滑らかに)
+let gCatBg=true;            // 同カテゴリの背面クラウド表示 ON/OFF
+let gSim2DSettled=false;    // 2Dレイアウトが収束済みか (収束後は固定して揺れを止める)
 // クラスター型ネットワークの設定
-let gClusterCfg={axis:'relevance', sort:'score', top:5};
-let gStars=[]; // 星空背景
-let gTime=0;   // フレーム累積時間 (アニメ用)
+let gClusterCfg={axis:'relevance', sort:'score', top:15};
+let gTime=0;                 // フレーム累積時間 (秒)
+function toggleCatBg(){
+  gCatBg=!gCatBg;
+  const b=document.getElementById('graph-catbg-btn');
+  if(b){b.style.opacity=gCatBg?'1':'0.45';}
+}
+function setGraphMode(m){
+  if(gMode===m)return;
+  gMode=m;
+  document.querySelectorAll('#graph-mode-tabs .graph-tab').forEach(b=>b.classList.toggle('active',b.dataset.mode===m));
+  gZoomFit();
+  if(gMode==='2d') gInit2DLayout();
+}
 function setGraphAxis(v){gClusterCfg.axis=v;document.querySelectorAll('#graph-axis-tabs .graph-tab').forEach(b=>b.classList.toggle('active',b.dataset.axis===v));reloadGraph();}
 function setGraphSort(v){gClusterCfg.sort=v;document.querySelectorAll('#graph-sort-tabs .graph-tab').forEach(b=>b.classList.toggle('active',b.dataset.sort===v));reloadGraph();}
 function setGraphTop(v){gClusterCfg.top=v;document.querySelectorAll('#graph-top-tabs .graph-tab').forEach(b=>b.classList.toggle('active',+b.dataset.top===v));reloadGraph();}
-function gZoomFit(){gZoom=1;gRotX=0.25;gRotY=0;}
+function gZoomFit(){gZoom=1;gRotX=0.3;gRotY=0;gPanX=0;gPanY=0;}
 // 色変換: '#8ab0be' or 'rgb(...)' → 'rgba(r,g,b,a)'
 function gHexRgba(hex, a){
   if(!hex) return `rgba(140,170,185,${a})`;
@@ -1842,70 +2234,7 @@ function gHexRgba(hex, a){
   const r=parseInt(h.slice(0,2),16), g=parseInt(h.slice(2,4),16), b=parseInt(h.slice(4,6),16);
   return `rgba(${r},${g},${b},${a})`;
 }
-// 星空生成 (キャンバスサイズに比例した数を散布)
-function gGenStars(W, H){
-  const stars=[];
-  const count=Math.min(280, Math.max(80, Math.floor(W*H/9000)));
-  for(let i=0;i<count;i++){
-    const colorRoll=Math.random();
-    stars.push({
-      x: Math.random()*W,
-      y: Math.random()*H,
-      size: Math.random()<0.82?1:(Math.random()<0.5?1.5:2),
-      brightness: 0.3+Math.random()*0.65,
-      twinkle: 0.4+Math.random()*1.8,
-      phase: Math.random()*Math.PI*2,
-      depth: 0.2+Math.random()*0.8, // パララックス強度
-      color: colorRoll<0.10?'180,200,255':(colorRoll<0.17?'255,220,200':'235,240,250'),
-    });
-  }
-  return stars;
-}
-
-// ── アニメーション状態 ──
-let gAnim={
-  phase:'idle',    // idle|popup|hold|release
-  selOrigin:null,  // {x,y,z} 選択ノードの元座標
-  selTarget:null,  // {x,y,z} ポップアップ先
-  lerp:0,
-  bgLerp:0,        // 0=元位置 1=左上クラスター
-  bgCenter:null,   // 球体中心（ワールド座標）
-  bgTarget:null,   // 左上クラスター中心（ワールド座標）
-  bgScale:0.5,     // 左上クラスターの縮小率
-};
-function easeOutBack(t){const c=1.8;return 1+(c+1)*Math.pow(t-1,3)+c*Math.pow(t-1,2);}
-function easeInOutQuad(t){return t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;}
-
-// 現在の回転を考慮した逆投影: スクリーン座標(sx,sy)+回転空間z(rz) → ワールド座標
-function invProj3D(sx,sy,rz,W,H){
-  const fov=700, s=(fov/(fov+rz))*gZoom;
-  const rx=(sx-W/2)/s, ry=(sy-H/2)/s;
-  // 逆RotX
-  const CX=Math.cos(gRotX),SX=Math.sin(gRotX);
-  const y_inv=ry*CX+rz*SX, z_inv=-ry*SX+rz*CX;
-  // 逆RotY
-  const CY=Math.cos(gRotY),SY=Math.sin(gRotY);
-  return{x:rx*CY+z_inv*SY, y:y_inv, z:-rx*SY+z_inv*CY};
-}
-
-function gStartAnim(center,W,H){
-  gAnim.selOrigin={x:center._x,y:center._y,z:center._z};
-  // ポップ先: パネル左端近く。現在の回転を逆算してワールド座標へ
-  gAnim.selTarget=invProj3D(W*0.46,H*0.70,-240,W,H);
-  gAnim.lerp=0;
-  // 他ノードの移動先: 画面左上(W*0.14, H*0.17)を中心に縮小クラスター
-  // invProj3Dで現在の回転を考慮 → どんな回転状態でも常に左上へ
-  gAnim.bgCenter={x:gSphereOff.x, y:gSphereOff.y, z:0};
-  gAnim.bgTarget=invProj3D(W*0.14, H*0.17, 0, W, H);
-  gAnim.bgScale=0.5;
-  gAnim.bgLerp=0; // 0→1へアニメーション
-  gAnim.phase='popup';
-}
-function gStopAnim(){
-  if(gAnim.phase==='idle')return;
-  gAnim.phase='release';
-}
-
+// 3D透視投影
 function proj3D(x,y,z,cx,cy){
   const cy_=Math.cos(gRotY),sy_=Math.sin(gRotY);
   const x1=x*cy_-z*sy_,z1=x*sy_+z*cy_;
@@ -1914,10 +2243,109 @@ function proj3D(x,y,z,cx,cy){
   const fov=700,s=(fov/(fov+z2))*gZoom;
   return{sx:cx+x1*s,sy:cy+y1*s,scale:s,depth:z2};
 }
-function fibSphere(n,R){
-  const pts=[],g=Math.PI*(3-Math.sqrt(5));
-  for(let i=0;i<n;i++){const y=1-(i/(n-1||1))*2,r=Math.sqrt(1-y*y),t=g*i;pts.push({x:R*r*Math.cos(t),y:R*y,z:R*r*Math.sin(t)});}
-  return pts;
+// ノード半径 (Obsidian流: 次数=接続数を主軸に、重要度を少し加味)
+function gNodeBaseR(n){
+  const deg=gDeg[n.id]||0;
+  return (n.kind==='hub'?5:3) + Math.sqrt(deg)*1.7 + (n.importance||0)/100*2;
+}
+// 隣接マップ構築
+function gBuildAdjacency(){
+  gDeg={};gAdj={};
+  gNodes.forEach(n=>{gDeg[n.id]=0;gAdj[n.id]=new Set();});
+  gLinks.forEach(l=>{
+    if(gDeg[l._s.id]==null||gDeg[l._t.id]==null)return;
+    gDeg[l._s.id]++;gDeg[l._t.id]++;
+    gAdj[l._s.id].add(l._t.id);gAdj[l._t.id].add(l._s.id);
+  });
+}
+// 2Dフォースレイアウトの初期化 (ハブを面状に散布 → 収束させて固定。円形ではなく有機的に)
+function gInit2DLayout(){
+  // ハブを黄金角スパイラルで初期配置 (横長に散らして円形対称を崩す)
+  const hubIds=gNodes.filter(n=>n.kind==='hub').map(n=>n.id);
+  const seed={};
+  hubIds.forEach((id,i)=>{
+    const t=i*2.399963229;            // 黄金角
+    const rad=46*Math.sqrt(i+0.6);
+    seed[id]={x:Math.cos(t)*rad*1.4, y:Math.sin(t)*rad*0.8};
+  });
+  gNodes.forEach((n,i)=>{
+    const s=seed[gClusterId(n)]||{x:0,y:0};
+    const jx=((i*131)%47-23), jy=((i*197)%43-21);
+    n._x2=s.x+jx; n._y2=s.y+jy;
+    n._vx=0;n._vy=0;
+  });
+  // 表示前にシミュレーションを回し切って静止状態にする (描画中に揺れないように)
+  gSim2DSettled=false;
+  for(let i=0;i<700;i++) gStep2D(1);
+  gNodes.forEach(n=>{n._vx=0;n._vy=0;});
+  gSim2DSettled=true;
+}
+// 2Dフォースシミュレーション (反発 + リンクばね + クラスタ凝集[動的重心] + 弱い中央重力)
+// 固定アンカーを使わないので全体が円形にならず、適度な距離で面を埋める有機的配置になる
+function gStep2D(dt){
+  const h=Math.min(dt,1.5);
+  const rep=1100, spring=0.03, springLen=34, cohesion=0.05, grav=0.0025, damp=0.85, vmax=8;
+  const ns=gNodes, N=ns.length;
+  // 各クラスタの動的重心を算出 (ここへ凝集させて島を保つ)
+  const cc={};
+  ns.forEach(n=>{const c=gClusterId(n);const o=cc[c]||(cc[c]={x:0,y:0,n:0});o.x+=n._x2;o.y+=n._y2;o.n++;});
+  Object.values(cc).forEach(o=>{o.x/=o.n;o.y/=o.n;});
+  for(let i=0;i<N;i++){
+    const a=ns[i];let fx=0,fy=0;
+    for(let j=0;j<N;j++){
+      if(i===j)continue;const b=ns[j];
+      let dx=a._x2-b._x2,dy=a._y2-b._y2,d2=dx*dx+dy*dy;if(d2<1)d2=1;
+      const d=Math.sqrt(d2),f=rep/d2;fx+=dx/d*f;fy+=dy/d*f;
+    }
+    // 自クラスタの重心へ凝集 (島をまとめる) + ごく弱い中央重力 (飛散防止のみ)
+    const o=cc[gClusterId(a)];
+    if(o){fx+=(o.x-a._x2)*cohesion;fy+=(o.y-a._y2)*cohesion;}
+    fx-=a._x2*grav;fy-=a._y2*grav;
+    a._fx=fx;a._fy=fy;
+  }
+  // クラスタ間配置は「ハブ間リンクの構造」で決める → 円形でなく連結に沿った有機的な形に
+  gLinks.forEach(l=>{
+    const a=l._s,b=l._t;let dx=b._x2-a._x2,dy=b._y2-a._y2;const d=Math.max(1,Math.hypot(dx,dy));
+    const same=gClusterId(a)===gClusterId(b);
+    const k=same?spring:spring*0.8;             // ハブ間リンクをしっかり効かせる
+    const rest=same?springLen:springLen*2.6;    // 別クラスタ間は適度な距離を保つ
+    const f=(d-rest)*k,ux=dx/d,uy=dy/d;
+    a._fx+=ux*f;a._fy+=uy*f;b._fx-=ux*f;b._fy-=uy*f;
+  });
+  ns.forEach(n=>{
+    n._vx=Math.max(-vmax,Math.min(vmax,(n._vx+n._fx*h)*damp));
+    n._vy=Math.max(-vmax,Math.min(vmax,(n._vy+n._fy*h)*damp));
+    n._x2+=n._vx*h;n._y2+=n._vy*h;
+  });
+}
+// 凸包 (Andrew's monotone chain)。点群を時計回りの外周点列に
+function gConvexHull(pts){
+  if(pts.length<3) return pts.slice();
+  const p=pts.slice().sort((a,b)=>a.x-b.x||a.y-b.y);
+  const cross=(o,a,b)=>(a.x-o.x)*(b.y-o.y)-(a.y-o.y)*(b.x-o.x);
+  const lo=[];
+  for(const pt of p){while(lo.length>=2&&cross(lo[lo.length-2],lo[lo.length-1],pt)<=0)lo.pop();lo.push(pt);}
+  const up=[];
+  for(let i=p.length-1;i>=0;i--){const pt=p[i];while(up.length>=2&&cross(up[up.length-2],up[up.length-1],pt)<=0)up.pop();up.push(pt);}
+  lo.pop();up.pop();
+  return lo.concat(up);
+}
+// 凸包を重心から外側へ pad 拡張 (領域に余白を持たせる)
+function gExpandHull(hull,cx,cy,pad){
+  return hull.map(h=>{const dx=h.x-cx,dy=h.y-cy,d=Math.max(1,Math.hypot(dx,dy));return {x:h.x+dx/d*pad,y:h.y+dy/d*pad};});
+}
+// 外周点列を角丸の閉曲線としてパス化 (中点を経由する二次ベジェ)
+function gPathSmoothClosed(ctx,pts){
+  ctx.beginPath();
+  const n=pts.length;
+  const m0x=(pts[0].x+pts[n-1].x)/2, m0y=(pts[0].y+pts[n-1].y)/2;
+  ctx.moveTo(m0x,m0y);
+  for(let i=0;i<n;i++){
+    const cur=pts[i], nx=pts[(i+1)%n];
+    const mx=(cur.x+nx.x)/2, my=(cur.y+nx.y)/2;
+    ctx.quadraticCurveTo(cur.x,cur.y,mx,my);
+  }
+  ctx.closePath();
 }
 
 async function openGraph(){
@@ -1953,50 +2381,59 @@ async function buildGraph(){
     document.getElementById('graph-stats').textContent=`ハブ${nHub} · 関連${nSat} · ハブ間リンク${nHH}`;
     const container=document.getElementById('graph-container');
     const W=container.clientWidth,H=container.clientHeight;
-    // サーバから返ってきた正規化座標 [-1.5, 1.5] をスクリーンスケールへ
-    const R=Math.min(W,H)*0.32;
-    const offX=-W*0.18, offY=-H*0.06;
-    gSphereOff={x:offX,y:offY};
+    // サーバ正規化座標 → 3Dワールド座標。ハブ中心を中央へ寄せてクラスタを密集・重ねる
+    const R=Math.min(W,H)*0.40;
+    const HUBC=0.36; // ハブ円の収縮率 (小さいほど島が中央に密集)
+    const hubPos={};
+    hubs.forEach(h=>{hubPos[h.id]={x:h.x||0,y:h.y||0,z:h.z||0};});
     gNodes.forEach(n=>{
-      n._x=(n.x||0)*R+offX;
-      n._y=(n.y||0)*R+offY;
-      n._z=(n.z||0)*R;
+      if(n.kind==='hub'){
+        n._x=(n.x||0)*HUBC*R; n._y=(n.y||0)*HUBC*R; n._z=(n.z||0)*HUBC*R;
+      } else {
+        const hp=hubPos[n.hub_id]||{x:0,y:0,z:0};
+        // ハブ中心は収縮、サテライトのハブ周りオフセットは保持
+        n._x=(hp.x*HUBC+((n.x||0)-hp.x))*R;
+        n._y=(hp.y*HUBC+((n.y||0)-hp.y))*R;
+        n._z=(hp.z*HUBC+((n.z||0)-hp.z))*R;
+      }
     });
     gNodeMap={};gNodes.forEach(n=>gNodeMap[n.id]=n);
     gLinks.forEach(l=>{l._s=gNodeMap[l.source];l._t=gNodeMap[l.target];});
     gLinks=gLinks.filter(l=>l._s&&l._t);
-    // パーティクル初期化
-    gParts=gLinks.map(l=>({l,t:Math.random()}));
+    gBuildClusters(hubs);
+    gBuildAdjacency();
+    gInit2DLayout();
     // Canvas生成
     gCanvas=document.createElement('canvas');
     gCanvas.style.cssText='position:absolute;inset:0;width:100%;height:100%;display:block';
     gCanvas.width=W;gCanvas.height=H;
     container.appendChild(gCanvas);
     gCtx=gCanvas.getContext('2d');
-    gStars=gGenStars(W, H);
     gTime=0;
-    gZoom=1;gRotX=0.25;gRotY=0;gAutoRotate=true;gHovered=null;
-    // マウスイベント
+    gZoomFit();gAutoRotate=true;gHovered=null;
+    // ── マウス操作 (3D:ドラッグで回転 / 2D:ドラッグでパン) ──
     gCanvas.addEventListener('mousedown',e=>{
-      gDragging=true;gLastMX=e.clientX;gLastMY=e.clientY;
-      // 単発クリック時は自動回転を止めない (空白クリックによるトグルのため)
-      // 実際にドラッグが始まった時点で mousemove が gAutoRotate=false を設定する
+      gDragging=true;gMoved=false;gLastMX=e.clientX;gLastMY=e.clientY;
     });
     window.addEventListener('mouseup',()=>gDragging=false);
     gCanvas.addEventListener('mousemove',e=>{
-      // ノード選択中・解除アニメ中はドラッグ回転を無効
-      if(gDragging&&!gSelectedNode&&!gReleasingNode){
+      if(gDragging){
         const dx=e.clientX-gLastMX, dy=e.clientY-gLastMY;
-        if(Math.abs(dx)>1||Math.abs(dy)>1) gAutoRotate=false; // 実移動時のみ停止
-        gRotY+=dx*0.006;gRotX+=dy*0.004;
+        if(Math.abs(dx)>1||Math.abs(dy)>1) gMoved=true;
+        if(gMode==='2d'){
+          gPanX+=dx/gZoom; gPanY+=dy/gZoom;
+        } else if(!gSelectedNode){
+          if(gMoved) gAutoRotate=false;
+          gRotY+=dx*0.006; gRotX+=dy*0.004;
+        }
         gLastMX=e.clientX;gLastMY=e.clientY;
       }
       gUpdateHover(e);
     });
-    gCanvas.addEventListener('wheel',e=>{gZoom*=e.deltaY>0?0.92:1.09;gZoom=Math.max(0.3,Math.min(4,gZoom));e.preventDefault();},{passive:false});
+    gCanvas.addEventListener('wheel',e=>{gZoom*=e.deltaY>0?0.92:1.09;gZoom=Math.max(0.2,Math.min(6,gZoom));e.preventDefault();},{passive:false});
 
     // ── タッチ操作 (スマホ対応) ──
-    gCanvas.style.touchAction='none'; // ブラウザのデフォルトスクロールを無効化
+    gCanvas.style.touchAction='none';
     let gTouchMoved=false, gPinchStartDist=0, gPinchStartZoom=1, gTouchStartX=0, gTouchStartY=0;
     gCanvas.addEventListener('touchstart',e=>{
       e.preventDefault();
@@ -2004,7 +2441,6 @@ async function buildGraph(){
         gDragging=true; gTouchMoved=false;
         gTouchStartX=gLastMX=e.touches[0].clientX;
         gTouchStartY=gLastMY=e.touches[0].clientY;
-        // タップ単体では止めず、実移動した時のみ停止 (touchmoveで設定)
       } else if(e.touches.length===2){
         gDragging=false;
         gPinchStartDist=Math.hypot(e.touches[0].clientX-e.touches[1].clientX, e.touches[0].clientY-e.touches[1].clientY);
@@ -2013,17 +2449,19 @@ async function buildGraph(){
     },{passive:false});
     gCanvas.addEventListener('touchmove',e=>{
       e.preventDefault();
-      if(e.touches.length===1&&gDragging&&!gSelectedNode&&!gReleasingNode){
+      if(e.touches.length===1&&gDragging){
         const dx=e.touches[0].clientX-gLastMX, dy=e.touches[0].clientY-gLastMY;
-        if(Math.abs(e.touches[0].clientX-gTouchStartX)>6||Math.abs(e.touches[0].clientY-gTouchStartY)>6){
-          gTouchMoved=true;
-          gAutoRotate=false; // 実際にスワイプし始めたら停止
+        if(Math.abs(e.touches[0].clientX-gTouchStartX)>6||Math.abs(e.touches[0].clientY-gTouchStartY)>6) gTouchMoved=true;
+        if(gMode==='2d'){
+          gPanX+=dx/gZoom; gPanY+=dy/gZoom;
+        } else if(!gSelectedNode){
+          if(gTouchMoved) gAutoRotate=false;
+          gRotY+=dx*0.006; gRotX+=dy*0.004;
         }
-        gRotY+=dx*0.006; gRotX+=dy*0.004;
         gLastMX=e.touches[0].clientX; gLastMY=e.touches[0].clientY;
       } else if(e.touches.length===2){
         const dist=Math.hypot(e.touches[0].clientX-e.touches[1].clientX, e.touches[0].clientY-e.touches[1].clientY);
-        gZoom=Math.max(0.3,Math.min(4, gPinchStartZoom*dist/gPinchStartDist));
+        gZoom=Math.max(0.2,Math.min(6, gPinchStartZoom*dist/gPinchStartDist));
         gTouchMoved=true;
       }
       if(e.touches.length===1) gUpdateHover({clientX:e.touches[0].clientX,clientY:e.touches[0].clientY});
@@ -2032,29 +2470,23 @@ async function buildGraph(){
       e.preventDefault();
       gDragging=false;
       if(!gTouchMoved&&e.changedTouches.length===1&&e.touches.length===0){
-        if(gSelectedNode||gReleasingNode){
-          gClosePanel(); // 選択中はどこをタップしても閉じる
-        } else {
-          const t=e.changedTouches[0];
-          gUpdateHover({clientX:t.clientX,clientY:t.clientY});
-          if(gHovered){gOpenPanel(gHovered);}
-          else { gAutoRotate=!gAutoRotate; } // 空白タップでトグル
-        }
+        const t=e.changedTouches[0];
+        gUpdateHover({clientX:t.clientX,clientY:t.clientY});
+        if(gHovered){gOpenPanel(gHovered);}
+        else if(gSelectedNode){gClosePanel();}
+        else if(gMode==='3d'){gAutoRotate=!gAutoRotate;}
       }
     },{passive:false});
 
     gCanvas.addEventListener('click',e=>{
-      if(gDragging)return;
-      if(gSelectedNode||gReleasingNode){
-        gClosePanel(); // 選択中はどこをクリックしても閉じる
-        return;
-      }
+      if(gMoved)return; // ドラッグ後のクリックは無視
       gUpdateHover(e);
       if(gHovered){
         gOpenPanel(gHovered);
-      } else {
-        // 空白クリック: 自動回転をトグル (止まっていたら動かす / 動いていたら止める)
-        gAutoRotate=!gAutoRotate;
+      } else if(gSelectedNode){
+        gClosePanel(); // 空白クリックで選択解除
+      } else if(gMode==='3d'){
+        gAutoRotate=!gAutoRotate; // 空白クリックで自動回転トグル
       }
     });
     loading.style.display='none';
@@ -2067,20 +2499,20 @@ function gUpdateHover(e){
   if(!gCanvas)return;
   const rect=gCanvas.getBoundingClientRect(),mx=e.clientX-rect.left,my=e.clientY-rect.top;
   const cx=gCanvas.width/2,cy=gCanvas.height/2;
-  const mScale=window.innerWidth<=768?0.55:1;
+  const mScale=window.innerWidth<=768?0.7:1;
   let best=null,bestD=9999;
   gNodes.forEach(n=>{
-    const p=proj3D(n._x,n._y,n._z,cx,cy);
-    const isHub=n.kind==='hub';
-    const baseR=isHub?(13+Math.pow((n.importance||0)/100,0.6)*6):Math.max(2.5,Math.pow((n.importance||0)/100,0.7)*7);
-    const r=Math.max(2,baseR*p.scale*mScale);
-    const d=Math.hypot(p.sx-mx,p.sy-my);
-    if(d<r+10&&d<bestD){bestD=d;best=n;}
+    let sx,sy,scale;
+    if(gMode==='2d'){sx=cx+(n._x2+gPanX)*gZoom;sy=cy+(n._y2+gPanY)*gZoom;scale=gZoom;}
+    else{const p=proj3D(n._x,n._y,n._z,cx,cy);sx=p.sx;sy=p.sy;scale=p.scale;}
+    const r=Math.max(2,gNodeBaseR(n)*mScale*scale);
+    const d=Math.hypot(sx-mx,sy-my);
+    if(d<r+8&&d<bestD){bestD=d;best=n;}
   });
   gHovered=best;
   const tip=document.getElementById('graph-tooltip');
   if(best){
-    const col=catColor(best.category);
+    const col=gNodeColor(best);
     tip.style.cssText=`display:block;position:absolute;left:${Math.min(e.clientX+14,window.innerWidth-300)}px;top:${Math.min(e.clientY-10,window.innerHeight-130)}px;background:rgba(9,11,15,0.95);border:1px solid ${col}55;border-radius:8px;padding:8px 12px;font-size:12px;color:var(--text);max-width:280px;pointer-events:none;z-index:20;line-height:1.5`;
     const kindLabel=best.kind==='hub'?`<span style="background:rgba(255,255,255,0.12);padding:1px 6px;border-radius:3px;color:#fff;margin-right:6px">HUB${best.rank?' '+best.rank:''}</span>`:'';
     tip.innerHTML=`<div style="font-size:10px;margin-bottom:4px;font-family:var(--mono);display:flex;align-items:center">${kindLabel}<span style="color:${col}">${escHtml(best.source||'').toUpperCase()}</span><span style="color:var(--text3);margin-left:6px">${best.category||''}</span></div><div style="font-weight:500">${escHtml(best.title||'')}</div><div style="color:var(--text2);font-size:11px;margin-top:4px">重要度 ${Math.round(best.importance||0)}  関心度 ${Math.round(best.relevance||0)}</div>`;
@@ -2092,250 +2524,185 @@ let gLastT=0;
 function gRenderLoop(t=0){
   if(!document.getElementById('graph-overlay').classList.contains('open')){gAnimId=null;return;}
   const dt=Math.min((t-gLastT)/16,3);gLastT=t;
-  gTime+=dt*0.016; // 秒換算
-  if(gAutoRotate)gRotY+=0.002*dt;
+  gTime+=dt*0.016;
   const W=gCanvas.width,H=gCanvas.height,cx=W/2,cy=H/2;
+  const mScale=window.innerWidth<=768?0.7:1;
 
-  // ── アニメーション ──
-  const selNode=gSelectedNode||gReleasingNode; // release中もノードを追跡
-  if(gAnim.phase==='popup'){
-    gAnim.lerp=Math.min(1,gAnim.lerp+0.05*dt);
-    gAnim.bgLerp=Math.min(1,gAnim.bgLerp+0.07*dt); // 他ノードは少し速めに左上へスライド
-    if(selNode){
-      const e=easeOutBack(gAnim.lerp);
-      const o=gAnim.selOrigin,tg=gAnim.selTarget;
-      selNode._x=o.x+(tg.x-o.x)*e;
-      selNode._y=o.y+(tg.y-o.y)*e;
-      selNode._z=o.z+(tg.z-o.z)*e;
-    }
-    if(gAnim.lerp>=1) gAnim.phase='hold';
-  }
-  else if(gAnim.phase==='release'){
-    gAnim.lerp=Math.max(0,gAnim.lerp-0.06*dt);
-    gAnim.bgLerp=Math.max(0,gAnim.bgLerp-0.06*dt);
-    if(selNode){
-      const o=gAnim.selOrigin;
-      selNode._x+=(o.x-selNode._x)*0.14*dt;
-      selNode._y+=(o.y-selNode._y)*0.14*dt;
-      selNode._z+=(o.z-selNode._z)*0.14*dt;
-    }
-    if(gAnim.bgLerp<=0){
-      gAnim.phase='idle';
-      gReleasingNode=null; // 元位置への帰還完了
-      gAutoRotate=true;    // 全ノードの回転を再開
-    }
-  }
-
-  // 背景 (深宇宙風グラデーション)
-  const bgGrad=gCtx.createRadialGradient(W*0.5, H*0.5, 0, W*0.5, H*0.5, Math.max(W,H)*0.8);
-  bgGrad.addColorStop(0, '#0c1220');
-  bgGrad.addColorStop(0.45, '#06080f');
-  bgGrad.addColorStop(1, '#000005');
+  // 背景 (白系のやさしいグラデ)
+  const bgGrad=gCtx.createRadialGradient(cx,cy*0.85,0,cx,cy,Math.max(W,H)*0.85);
+  bgGrad.addColorStop(0,G_BG_TOP);
+  bgGrad.addColorStop(1,G_BG_BOT);
   gCtx.fillStyle=bgGrad;
   gCtx.fillRect(0,0,W,H);
-  // 星空 (パララックス: 回転で僅かに動く)
-  if(gStars.length){
-    gStars.forEach(s=>{
-      const px=((s.x + gRotY*s.depth*40) % W + W) % W;
-      const py=Math.max(0, Math.min(H, s.y + gRotX*s.depth*15));
-      const tw=0.5+0.5*Math.sin(gTime*s.twinkle + s.phase);
-      gCtx.globalAlpha=s.brightness*tw;
-      gCtx.fillStyle=`rgb(${s.color})`;
-      gCtx.fillRect(px, py, s.size, s.size);
-    });
-    gCtx.globalAlpha=1.0;
-  }
-  const selId=selNode?.id;
-  const bg=gAnim.bgLerp;
-  const bgE=easeInOutQuad(bg);
 
-  // 他ノードを左上クラスター位置へ補間してプロジェクション
-  const proj=gNodes.map(n=>{
-    let wx=n._x,wy=n._y,wz=n._z;
-    if(selId&&n.id!==selId&&gAnim.phase!=='idle'&&gAnim.bgTarget){
-      // 目標位置: bgTarget中心 + 球内相対位置×縮小率
-      const bc=gAnim.bgCenter, bt=gAnim.bgTarget, sf=gAnim.bgScale;
-      const tx=bt.x+(n._x-bc.x)*sf;
-      const ty=bt.y+(n._y-bc.y)*sf;
-      const tz=bt.z+(n._z-bc.z)*sf;
-      wx=n._x+(tx-n._x)*bgE;
-      wy=n._y+(ty-n._y)*bgE;
-      wz=n._z+(tz-n._z)*bgE;
-    }
-    return {...proj3D(wx,wy,wz,cx,cy),n};
-  }).sort((a,b)=>a.depth-b.depth);
+  // ── プロジェクション ──
+  let proj;
+  if(gMode==='2d'){
+    if(!gSim2DSettled) gStep2D(dt); // 収束前のみ更新。収束後は固定して揺れを止める
+    proj=gNodes.map(n=>({sx:cx+(n._x2+gPanX)*gZoom, sy:cy+(n._y2+gPanY)*gZoom, scale:gZoom, depth:0, n}));
+  } else {
+    if(gAutoRotate&&!gSelectedNode)gRotY+=0.0016*dt;
+    proj=gNodes.map(n=>({...proj3D(n._x,n._y,n._z,cx,cy),n})).sort((a,b)=>a.depth-b.depth);
+  }
   const pmap={};proj.forEach(p=>pmap[p.n.id]=p);
 
-  // エッジ (ベジェ曲線＋グラデーション)
-  const connSet=selId?new Set(gLinks.filter(l=>l._s.id===selId||l._t.id===selId).flatMap(l=>[l._s.id,l._t.id])):null;
-  gLinks.forEach((l, li)=>{
-    const s=pmap[l._s.id],t=pmap[l._t.id];if(!s||!t)return;
-    const isConn=connSet&&(l._s.id===selId||l._t.id===selId);
-    const isHH=l.type==='hub-hub';
-    // 奥行きフォグ
-    const avgD=(s.depth+t.depth)*0.5;
-    const fog=Math.max(0.45, Math.min(1.05, 1-avgD/650));
-    const baseA=isHH?Math.min(0.65,0.30+l.weight*0.05):Math.min(0.38,0.12+l.weight*0.05);
-    const alpha=(selId?(isConn?Math.min(0.95,l.weight*0.12+0.6):baseA*Math.max(0.04,1-bgE*0.9)):baseA)*fog;
-    const lw=(isConn?Math.min(l.weight*0.45+1.6,3.6):(isHH?Math.min(1.4+l.weight*0.24,2.8):Math.min(0.7+l.weight*0.16,1.4)))*fog;
-    // ベジェ制御点 (中点から垂直方向にオフセット、リンク毎に符号を変えて自然に)
-    const mx=(s.sx+t.sx)*0.5, my=(s.sy+t.sy)*0.5;
-    const dx=t.sx-s.sx, dy=t.sy-s.sy;
-    const len=Math.max(1, Math.hypot(dx,dy));
-    const sign=(li%2===0)?1:-1;
-    const off=len*(isHH?0.22:0.14)*sign;
-    const ctlX=mx + (-dy/len)*off;
-    const ctlY=my + (dx/len)*off;
-    // 色: 送信元と送信先のカテゴリ色をグラデで繋ぐ、ハブ間は紫帯
-    const grad=gCtx.createLinearGradient(s.sx, s.sy, t.sx, t.sy);
-    if(isHH){
-      grad.addColorStop(0, `rgba(176,140,232,${alpha})`);
-      grad.addColorStop(0.5, `rgba(225,190,255,${Math.min(1, alpha*1.3)})`);
-      grad.addColorStop(1, `rgba(176,140,232,${alpha})`);
-    } else {
-      const cs=catColor(l._s.category), ct=catColor(l._t.category);
-      grad.addColorStop(0, gHexRgba(cs, alpha*0.9));
-      grad.addColorStop(1, gHexRgba(ct, alpha*0.6));
-    }
-    gCtx.strokeStyle=grad;
-    gCtx.lineWidth=lw;
-    gCtx.lineCap='round';
-    gCtx.beginPath();gCtx.moveTo(s.sx,s.sy);
-    gCtx.quadraticCurveTo(ctlX, ctlY, t.sx, t.sy);
-    gCtx.stroke();
-    // 制御点を後でパーティクルが追随できるよう保存
-    l._ctlX=ctlX; l._ctlY=ctlY;
-  });
-  // パーティクル（ベジェ曲線上を流れる + 光の尾）
-  gCtx.globalCompositeOperation='lighter';
-  gParts.forEach(p=>{
-    p.t=(p.t+0.003*dt)%1;
-    const s=pmap[p.l._s.id],t=pmap[p.l._t.id];if(!s||!t)return;
-    const isConn=connSet&&(p.l._s.id===selId||p.l._t.id===selId);
-    if(selId&&!isConn)return;
-    const isHH=p.l.type==='hub-hub';
-    const ctlX=p.l._ctlX!=null?p.l._ctlX:(s.sx+t.sx)*0.5;
-    const ctlY=p.l._ctlY!=null?p.l._ctlY:(s.sy+t.sy)*0.5;
-    // 二次ベジェ曲線上の点
-    const bez=(u)=>{
-      const m=1-u;
-      return {
-        x: m*m*s.sx + 2*m*u*ctlX + u*u*t.sx,
-        y: m*m*s.sy + 2*m*u*ctlY + u*u*t.sy
-      };
-    };
-    // 尾を引く: 6フレーム分の残像を描画
-    const trailCol=isHH?'201,168,242':(isConn?'180,210,225':'160,195,210');
-    for(let k=0;k<6;k++){
-      const u=(p.t - k*0.018 + 1) % 1;
-      const pt=bez(u);
-      const tA=(isConn?1.0:0.75) * Math.pow(1-k/6, 2.4);
-      gCtx.fillStyle=`rgba(${trailCol},${tA})`;
-      const rad=(isConn?1.8:1.2) * (1-k*0.12);
-      gCtx.beginPath();gCtx.arc(pt.x,pt.y,Math.max(0.3,rad),0,Math.PI*2);gCtx.fill();
-    }
-  });
-  gCtx.globalCompositeOperation='source-over';
+  // ── フォーカス集合 (選択 or ホバー + その隣接) ──
+  const focusId=(gSelectedNode&&gSelectedNode.id)||(gHovered&&gHovered.id)||null;
+  const hi=focusId?new Set([focusId,...(gAdj[focusId]||[])]):null;
+  // 減光遷移 (フォーカス時は他を滑らかに暗く)
+  const targetDim=focusId?1:0;
+  gDimLerp+=(targetDim-gDimLerp)*Math.min(1,0.18*dt);
+  const dimAmt=gDimLerp;
 
-  // ノード描画
-  const mScale=window.innerWidth<=768?0.55:1;
-  // ハブの脈動リング (lighter モードで重ね焼き)
-  gCtx.globalCompositeOperation='lighter';
-  proj.forEach(({sx,sy,scale,n,depth})=>{
-    if(n.kind!=='hub')return;
-    const col=catColor(n.category);
-    const isSel=selId&&n.id===selId;
-    if(isSel)return;
-    const imp=n.importance||0;
-    const baseR=(13+Math.pow(imp/100,0.6)*6)*mScale*scale;
-    const fog=Math.max(0.55, Math.min(1, 1-depth/700));
-    const bgOpacity=selId?Math.max(0.15,1-bgE*0.78):1.0;
-    // 3層の脈動リング
-    for(let k=0;k<3;k++){
-      const phase=gTime*0.7 + k*1.8 + (n.rank||0)*0.4;
-      const pulse=0.5+0.5*Math.sin(phase);
-      const ringR=baseR*(1.6 + k*0.85 + pulse*0.45);
-      const ringA=0.20*(1-k/3.5)*(0.35+0.65*pulse)*bgOpacity*fog;
-      gCtx.strokeStyle=gHexRgba(col, ringA);
-      gCtx.lineWidth=1.1;
-      gCtx.beginPath();gCtx.arc(sx,sy,ringR,0,Math.PI*2);gCtx.stroke();
-    }
-  });
-  gCtx.globalCompositeOperation='source-over';
-
-  proj.forEach(({sx,sy,scale,n,depth})=>{
-    const col=catColor(n.category);
-    const isHub=n.kind==='hub';
-    const imp=n.importance||0;
-    // 奥行きフォグ (深い位置のノードを少し霞ませる)
-    const fog=Math.max(0.55, Math.min(1, 1-depth/700));
-    // ハブは大きめ固定サイズ＋スコア要素、サテライトは小さめ
-    const baseR=isHub?(13+Math.pow(imp/100,0.6)*6)*mScale:Math.max(2.5,Math.pow(imp/100,0.7)*7)*mScale;
-    const isSel=selId&&n.id===selId;
-    const isH=!selId&&gHovered&&gHovered.id===n.id;
-    const popE=easeOutBack(Math.min(1,gAnim.lerp));
-    const popScale=isSel?(1+1.6*popE):1;
-    const r=Math.max(0.8,baseR*scale*popScale);
-    const bgOpacity=selId&&!isSel?Math.max(0.15,1-bgE*0.78):1.0;
-    gCtx.globalAlpha=bgOpacity*fog;
-    // ハブには常時グロー (lighter で柔らかく重ねる)
-    if(isHub||isSel){
-      const gr=r*(isSel?9:5.8);
-      const grd=gCtx.createRadialGradient(sx,sy,0,sx,sy,gr);
-      const hex=isSel?'#ffffff':col;
-      grd.addColorStop(0,hex+(isSel?'cc':'77'));grd.addColorStop(0.35,hex+'22');grd.addColorStop(1,hex+'00');
-      gCtx.globalCompositeOperation='lighter';
-      gCtx.fillStyle=grd;gCtx.beginPath();gCtx.arc(sx,sy,gr,0,Math.PI*2);gCtx.fill();
-      gCtx.globalCompositeOperation='source-over';
-    }
-    // コア (微妙な放射グラデで立体感)
-    const coreGrad=gCtx.createRadialGradient(sx-r*0.3, sy-r*0.3, 0, sx, sy, r);
-    if(isSel){coreGrad.addColorStop(0,'#ffffff');coreGrad.addColorStop(1,'#e8eef5');}
-    else if(isH){coreGrad.addColorStop(0,'#ffffff');coreGrad.addColorStop(1,col);}
-    else {coreGrad.addColorStop(0, gHexRgba(col,1.0));coreGrad.addColorStop(1, gHexRgba(col,0.75));}
-    gCtx.fillStyle=coreGrad;
-    gCtx.beginPath();gCtx.arc(sx,sy,r,0,Math.PI*2);gCtx.fill();
-    // ハブに順位バッジ
-    if(isHub&&!isSel&&n.rank){
-      gCtx.fillStyle=`rgba(255,255,255,${0.95*bgOpacity})`;
-      gCtx.font=`bold ${Math.max(13,r*1.2)}px var(--mono),monospace`;
-      gCtx.textAlign='center';gCtx.textBaseline='middle';
-      gCtx.fillText(String(n.rank), sx, sy);
-      gCtx.textAlign='left';gCtx.textBaseline='alphabetic';
-    }
-    gCtx.globalAlpha=1.0;
-  });
-
-  // ハブのタイトルラベル (最前面、選択中以外)
-  if(!selId){
-    proj.forEach(({sx,sy,scale,n,depth})=>{
-      if(n.kind!=='hub')return;
-      const imp=n.importance||0;
-      const baseR=(13+Math.pow(imp/100,0.6)*6)*mScale*scale;
-      const fog=Math.max(0.55, Math.min(1, 1-depth/700));
-      const title=(n.title||'').replace(/^\[[^\]]*\]\s*/,'');
-      // 全角換算で約24文字相当
-      const labelText=title.length>26?title.slice(0,26)+'…':title;
-      const labelY=sy+baseR+15;
-      gCtx.font='500 11px "Noto Sans JP",sans-serif';
-      const tw=gCtx.measureText(labelText).width;
-      // 背景プレート (薄く)
-      gCtx.fillStyle=`rgba(8,12,20,${0.55*fog})`;
-      gCtx.strokeStyle=`rgba(150,178,194,${0.18*fog})`;
-      gCtx.lineWidth=0.8;
-      const padX=8, padY=4;
-      const bgX=sx-tw/2-padX, bgY=labelY-padY-9, bgW=tw+padX*2, bgH=padY*2+13;
-      gCtx.beginPath();
-      if(gCtx.roundRect){gCtx.roundRect(bgX,bgY,bgW,bgH,5);}
-      else{gCtx.rect(bgX,bgY,bgW,bgH);}
-      gCtx.fill();gCtx.stroke();
-      // テキスト
-      gCtx.fillStyle=`rgba(232,238,245,${0.92*fog})`;
-      gCtx.textAlign='center';gCtx.textBaseline='middle';
-      gCtx.fillText(labelText, sx, labelY);
-      gCtx.textAlign='left';gCtx.textBaseline='alphabetic';
+  // ── 背面クラスタ領域 (ハブ=トピック単位。きれいな円のソフトauraで色分け) ──
+  const labelPills=[]; // クラスタ名ピルを最前面に描くため後でまとめて描画
+  if(gCatBg){
+    const fade=1-dimAmt*0.55; // フォーカス中は領域を少し落ち着かせる
+    const groups={};
+    proj.forEach(p=>{const c=gClusterId(p.n);(groups[c]=groups[c]||[]).push(p);});
+    Object.keys(groups).forEach(cid=>{
+      const ptsP=groups[cid];
+      const col=gClusterColorMap[cid]||'#9aa6c4';
+      // 領域の重心
+      let gx=0,gy=0;
+      ptsP.forEach(p=>{gx+=p.sx;gy+=p.sy;});
+      gx/=ptsP.length;gy/=ptsP.length;
+      // 半径は「平均距離」基準 (外れノードで巨大化しない=きれいな円)
+      let md=0;ptsP.forEach(p=>{md+=Math.hypot(p.sx-gx,p.sy-gy);});
+      md/=ptsP.length;
+      const rr=Math.max(34, md*1.7+26);
+      // きれいな円のソフトaura (ダーク背景で映える控えめな塗り)
+      const rg=gCtx.createRadialGradient(gx,gy,0,gx,gy,rr);
+      rg.addColorStop(0,gHexRgba(col,0.22*fade));
+      rg.addColorStop(0.75,gHexRgba(col,0.11*fade));
+      rg.addColorStop(1,gHexRgba(col,0));
+      gCtx.fillStyle=rg;
+      gCtx.beginPath();gCtx.arc(gx,gy,rr,0,Math.PI*2);gCtx.fill();
+      // クラスタ名ピルは後でまとめて (重なり順を最前面に)
+      const label=gHubTitleMap[cid];
+      if(label) labelPills.push({label,gx,gy,col,fade});
     });
   }
+
+  // ── エッジ (Obsidian風: 細線。2Dはなだらかな曲線で上質に) ──
+  gCtx.lineCap='round';
+  // フォーカス中は接続線を最後に描いて最前面へ (たどりやすく)
+  const edgeOrder=focusId
+    ? gLinks.map((l,li)=>[l,li]).sort((a,b)=>((hi&&(a[0]._s.id===focusId||a[0]._t.id===focusId))?1:0)-((hi&&(b[0]._s.id===focusId||b[0]._t.id===focusId))?1:0))
+    : gLinks.map((l,li)=>[l,li]);
+  edgeOrder.forEach(([l,li])=>{
+    const s=pmap[l._s.id],t=pmap[l._t.id];if(!s||!t)return;
+    const isHH=l.type==='hub-hub';
+    const active=hi&&(l._s.id===focusId||l._t.id===focusId);
+    const w=l.weight||1;
+    let col,alpha,lw;
+    if(active){
+      // フォーカス中の接続線: 接続元クラスタ色で強調
+      const fc=gNodeColor(l._s.kind==='hub'?l._s:l._t);
+      const m=fc.replace('#','');
+      col=`${parseInt(m.slice(0,2),16)},${parseInt(m.slice(2,4),16)},${parseInt(m.slice(4,6),16)}`;
+      alpha=0.9; lw=(isHH?2.0:1.6)+Math.min(w*0.14,1.4);
+    } else {
+      // 安静時はスチール系の線 (ダーク背景でたどれる濃さ)。強さ(weight)で太さ可変
+      col=isHH?'150,178,200':'130,150,172';
+      const baseA=isHH?0.45:0.26;
+      alpha=baseA*(1-dimAmt*0.8); // フォーカス中は非接続を減光
+      lw=(isHH?1.3:0.8)+Math.min(w*0.13,1.2);
+    }
+    if(gMode==='3d'){const f=Math.max(0.5,Math.min(1,1-((s.depth+t.depth)*0.5)/650));alpha*=f;}
+    gCtx.strokeStyle=`rgba(${col},${alpha})`;
+    gCtx.lineWidth=lw;
+    gCtx.beginPath();gCtx.moveTo(s.sx,s.sy);
+    if(gMode==='2d'){
+      // 中点を垂直方向へ少しずらした二次ベジェ (リンク毎に符号を変えて自然に)
+      const dx=t.sx-s.sx, dy=t.sy-s.sy, len=Math.max(1,Math.hypot(dx,dy));
+      const off=len*0.12*((li%2)?1:-1);
+      const mx=(s.sx+t.sx)/2+(-dy/len)*off, my=(s.sy+t.sy)/2+(dx/len)*off;
+      gCtx.quadraticCurveTo(mx,my,t.sx,t.sy);
+    } else {
+      gCtx.lineTo(t.sx,t.sy);
+    }
+    gCtx.stroke();
+  });
+
+  // ── ノード (トピック色のフラットな円、次数でサイズ) ──
+  proj.forEach(({sx,sy,scale,depth,n})=>{
+    const col=gNodeColor(n);
+    const isFocus=focusId===n.id;
+    const isInHi=hi&&hi.has(n.id);
+    const r=Math.max(1.3, gNodeBaseR(n)*mScale*scale);
+    const fog=gMode==='3d'?Math.max(0.45,Math.min(1,1-depth/700)):1;
+    const dimmed=hi&&!isInHi;
+    gCtx.globalAlpha=(dimmed?(1-dimAmt*0.72):1)*fog;
+    // コア (上方向にわずかなシェーンで質感)
+    const cg=gCtx.createRadialGradient(sx-r*0.4,sy-r*0.5,0,sx,sy,r*1.15);
+    cg.addColorStop(0,gHexRgba(col,1));
+    cg.addColorStop(1,gHexRgba(col,0.8));
+    gCtx.fillStyle=cg;
+    // 2Dはやわらかいドロップシャドウで浮遊感
+    if(gMode==='2d'&&!dimmed){gCtx.shadowColor='rgba(0,0,0,0.45)';gCtx.shadowBlur=Math.max(3,r*0.7);gCtx.shadowOffsetY=Math.max(1,r*0.22);}
+    gCtx.beginPath();gCtx.arc(sx,sy,r,0,Math.PI*2);gCtx.fill();
+    gCtx.shadowColor='transparent';gCtx.shadowBlur=0;gCtx.shadowOffsetY=0;
+    // 暗いリム (ダーク背景・色面から円を分離)
+    if(r>=2.2){
+      gCtx.strokeStyle='rgba(6,9,14,0.55)';
+      gCtx.lineWidth=Math.min(1.3,r*0.2);
+      gCtx.beginPath();gCtx.arc(sx,sy,r-gCtx.lineWidth*0.5,0,Math.PI*2);gCtx.stroke();
+    }
+    // フォーカスノードに濃い色のリング
+    if(isFocus){
+      gCtx.strokeStyle=gHexRgba(col,1);
+      gCtx.lineWidth=Math.max(1.5,r*0.24);
+      gCtx.beginPath();gCtx.arc(sx,sy,r+Math.max(3,r*0.6),0,Math.PI*2);gCtx.stroke();
+    }
+    gCtx.globalAlpha=1;
+  });
+
+  // ── ラベル ──
+  // 個別ノードのタイトルは「ホバー/選択した時にその接続先だけ」表示 (普段はクラスタ名のみ)
+  const taken=[];
+  const hit=(x1,y1,x2,y2)=>taken.some(o=>!(x2<o.x1||x1>o.x2||y2<o.y1||y1>o.y2));
+  if(hi){
+    gCtx.textAlign='center';gCtx.textBaseline='top';
+    const cands=proj.filter(p=>hi.has(p.n.id))
+      .map(p=>({p,r:Math.max(1.3,gNodeBaseR(p.n)*mScale*p.scale),pr:(p.n.id===focusId?1e9:0)+(gDeg[p.n.id]||0)}))
+      .sort((a,b)=>b.pr-a.pr);
+    cands.forEach(({p,r})=>{
+      const n=p.n, sx=p.sx, sy=p.sy;
+      const labelText=gShortTitle(n.title,18);
+      const isFocus=n.id===focusId;
+      const fs=isFocus?13:11;
+      gCtx.font=`${isFocus?'600 ':''}${fs}px "Noto Sans JP",sans-serif`;
+      const tw=gCtx.measureText(labelText).width;
+      const lx=sx, ly=sy+r+3;
+      const x1=lx-tw/2-3, y1=ly-1, x2=lx+tw/2+3, y2=ly+fs+2;
+      if(!isFocus && hit(x1,y1,x2,y2)) return;
+      taken.push({x1,y1,x2,y2});
+      // 暗いフチ取り＋明るい文字 (ダーク背景・色面どちらでも読める)
+      gCtx.lineWidth=3;gCtx.strokeStyle='rgba(6,9,14,0.9)';
+      gCtx.strokeText(labelText,lx,ly);
+      gCtx.fillStyle='rgba(226,232,240,0.98)';
+      gCtx.fillText(labelText,lx,ly);
+    });
+    gCtx.textAlign='left';gCtx.textBaseline='alphabetic';
+  }
+
+  // ── クラスタ名ピル (角丸・トピック色・最前面) ──
+  gCtx.textAlign='center';gCtx.textBaseline='middle';
+  gCtx.font='600 12px "Noto Sans JP",sans-serif';
+  labelPills.forEach(({label,gx,gy,col,fade})=>{
+    const tw=gCtx.measureText(label).width, padX=10, bh=22;
+    const bw=tw+padX*2, bx=gx-bw/2, by=gy-bh/2;
+    gCtx.globalAlpha=Math.max(0.35,fade);
+    gCtx.beginPath();
+    if(gCtx.roundRect){gCtx.roundRect(bx,by,bw,bh,11);}else{gCtx.rect(bx,by,bw,bh);}
+    gCtx.fillStyle=gHexRgba(col,0.92);gCtx.fill();
+    gCtx.strokeStyle='rgba(255,255,255,0.65)';gCtx.lineWidth=1;gCtx.stroke();
+    gCtx.fillStyle='#ffffff';
+    gCtx.fillText(label,gx,gy+0.5);
+    gCtx.globalAlpha=1;
+  });
+  gCtx.textAlign='left';gCtx.textBaseline='alphabetic';
 
   gAnimId=requestAnimationFrame(gRenderLoop);
 }
@@ -2345,8 +2712,7 @@ function gOpenPanel(node){
   gSelectedNode=node;
   document.getElementById('graph-reset-btn').style.display='';
   document.getElementById('graph-tooltip').style.display='none';
-  gAutoRotate=false;
-  gStartAnim(node,gCanvas?gCanvas.width:800,gCanvas?gCanvas.height:600);
+  if(gMode==='3d')gAutoRotate=false;
   const connected=gLinks.filter(l=>l._s.id===node.id||l._t.id===node.id).sort((a,b)=>b.weight-a.weight);
   const col=catColor(node.category);
   const summary=node.ai_summary||node.summary||'';
@@ -2466,9 +2832,8 @@ function gClosePanel(){
   panel.style.opacity='0';
   setTimeout(()=>panel.style.display='none', 220);
   document.getElementById('graph-reset-btn').style.display='none';
-  gReleasingNode=gSelectedNode;
   gSelectedNode=null;
-  gStopAnim();
+  if(gMode==='3d')gAutoRotate=true;
 }
 async function gConnCrossTopic(idx,aid,bid){
   const btn=document.querySelector(`#gconn-${idx} button:nth-of-type(1)`);
@@ -2522,7 +2887,6 @@ window.addEventListener('resize',()=>{
   if(gCanvas&&document.getElementById('graph-overlay').classList.contains('open')){
     const c=document.getElementById('graph-container');
     gCanvas.width=c.clientWidth;gCanvas.height=c.clientHeight;
-    gStars=gGenStars(gCanvas.width, gCanvas.height); // 星空を再生成
   }
 });
 </script>
@@ -3643,15 +4007,30 @@ def api_articles():
     per_page=int(request.args.get("per_page",10))
     filt=request.args.get("filter","all")
     sort=request.args.get("sort","newest")
+    collapse=request.args.get("collapse","1")!="0"  # 近似重複を集約 (デフォルトON)
     conn=get_db()
     base_q="SELECT * FROM articles WHERE language=?";p=[language]
     if category!="all": base_q+=" AND category=?";p.append(category)
     if filt=="important": base_q+=" AND is_important_news=1"
     elif filt=="liked": base_q+=" AND feedback='like'"
+    if collapse: base_q+=" AND (dup_of IS NULL OR dup_of='')"  # 代表記事のみ表示
     total=conn.execute(base_q.replace("SELECT *","SELECT COUNT(*)",1),p).fetchone()[0]
     order={"combined":"combined_score DESC,fetched_at DESC","newest":"fetched_at DESC","importance":"importance_score DESC,fetched_at DESC","relevance":"relevance_score DESC,fetched_at DESC"}.get(sort,"combined_score DESC,fetched_at DESC")
     base_q+=f" ORDER BY {order} LIMIT {per_page} OFFSET {(page-1)*per_page}"
     arts=[dict(r) for r in conn.execute(base_q,p).fetchall()]
+    for a in arts: a.pop("embedding",None)  # BLOBはJSON化不可なので除去
+    # 重複記事の集約情報 (代表ごとに、同じ出来事を報じた別ソースを付加)
+    if arts and collapse:
+        rep_ids=[a["id"] for a in arts]
+        ph=",".join(["?"]*len(rep_ids))
+        dup_rows=conn.execute(f"SELECT dup_of,source,url,title FROM articles WHERE dup_of IN ({ph})",rep_ids).fetchall()
+        dups_by_rep={}
+        for r in dup_rows: dups_by_rep.setdefault(r["dup_of"],[]).append({"source":r["source"],"url":r["url"],"title":r["title"]})
+        for a in arts:
+            ds=dups_by_rep.get(a["id"],[])
+            a["dup_count"]=len(ds)
+            a["dup_sources"]=sorted({a["source"]}|{d["source"] for d in ds if d["source"]})
+            a["dup_articles"]=ds[:6]
     # 各記事にエンティティチップを付加
     if arts:
         aids = [a["id"] for a in arts]
@@ -3673,6 +4052,82 @@ def api_articles():
     import math
     return jsonify({"articles":arts,"page":page,"total":total,"total_pages":math.ceil(total/per_page)})
 
+# 記事カード描画で使うカラムだけ抜き出す (embedding BLOBは除外)
+_CARD_COLS = ("id","title","ai_summary","summary","source","category","url",
+              "published","importance_score","relevance_score","is_important_news","feedback","personal_score")
+
+def _attach_entities(conn, arts):
+    if not arts: return
+    aids=[a["id"] for a in arts]
+    ph=",".join(["?"]*len(aids))
+    rows=conn.execute(
+        f"SELECT wea.article_id, e.id, e.type, e.canonical_name FROM wiki_entity_articles wea "
+        f"JOIN wiki_entities e ON e.id=wea.entity_id WHERE wea.article_id IN ({ph}) AND e.archived=0 "
+        f"ORDER BY e.mentions_count DESC", aids
+    ).fetchall()
+    by_art={}
+    for r in rows: by_art.setdefault(r["article_id"],[]).append({"id":r["id"],"type":r["type"],"name":r["canonical_name"]})
+    for a in arts: a["entities"]=by_art.get(a["id"],[])[:8]
+
+@app.route("/api/search")
+def api_search():
+    """意味検索: クエリを埋め込み、記事ベクトルとのcosine類似度で上位を返す。"""
+    q=request.args.get("q","").strip()
+    lang=request.args.get("language",get_setting("language","ja"))
+    limit=min(int(request.args.get("limit",20)),50)
+    if not q:
+        return jsonify({"articles":[],"query":q})
+    qv=ollama_embed(q)
+    if not qv:
+        return jsonify({"articles":[],"query":q,"error":"意味検索には埋め込みが必要です（Ollamaで nomic-embed-text を pull してください）"})
+    conn=get_db()
+    rows=conn.execute(
+        "SELECT id,title,ai_summary,summary,source,category,url,published,importance_score,"
+        "relevance_score,is_important_news,feedback,embedding FROM articles "
+        "WHERE language=? AND embedding IS NOT NULL AND (dup_of IS NULL OR dup_of='')", [lang]
+    ).fetchall()
+    scored=[]
+    for r in rows:
+        sim=cosine(qv, unpack_vec(r["embedding"]))
+        if sim>=0.3:  # 明らかに無関係な尾を除外
+            scored.append((sim,r))
+    scored.sort(key=lambda x:-x[0])
+    out=[]
+    for sim,r in scored[:limit]:
+        d={k:r[k] for k in _CARD_COLS}
+        d["similarity"]=round(sim,3)
+        out.append(d)
+    _attach_entities(conn, out)
+    conn.close()
+    return jsonify({"articles":out,"query":q})
+
+@app.route("/api/related")
+def api_related():
+    """指定記事に意味的に近い記事を返す（過去記事との“つながり”提示用）。"""
+    aid=request.args.get("id","")
+    limit=min(int(request.args.get("limit",6)),12)
+    conn=get_db()
+    base=conn.execute("SELECT embedding,language FROM articles WHERE id=?",[aid]).fetchone()
+    if not base or not base["embedding"]:
+        conn.close(); return jsonify({"articles":[],"error":"この記事には埋め込みがありません"})
+    bv=unpack_vec(base["embedding"]); lang=base["language"]
+    rows=conn.execute(
+        "SELECT id,title,source,category,url,published,embedding FROM articles "
+        "WHERE language=? AND embedding IS NOT NULL AND id!=? AND (dup_of IS NULL OR dup_of='')",
+        [lang, aid]
+    ).fetchall()
+    scored=[]
+    for r in rows:
+        scored.append((cosine(bv, unpack_vec(r["embedding"])), r))
+    scored.sort(key=lambda x:-x[0])
+    out=[]
+    for sim,r in scored[:limit]:
+        if sim<0.45: break  # 関連が薄いものは出さない
+        out.append({"id":r["id"],"title":r["title"],"source":r["source"],"url":r["url"],
+                    "category":r["category"],"published":r["published"],"similarity":round(sim,3)})
+    conn.close()
+    return jsonify({"articles":out})
+
 @app.route("/api/fetch", methods=["POST"])
 def api_fetch():
     lang=request.json.get("language",get_setting("language","ja"))
@@ -3689,6 +4144,7 @@ def api_feedback():
     if fb=="none":
         conn.execute("UPDATE articles SET feedback=NULL WHERE id=?",[aid])
         conn.commit();conn.close()
+        trigger_personalize()  # 好みが変わったので総合スコアを再計算
         return jsonify({"status":"ok"})
     conn.execute("UPDATE articles SET feedback=? WHERE id=?",[fb,aid])
     art=conn.execute("SELECT title,source,category FROM articles WHERE id=?",[aid]).fetchone()
@@ -3703,6 +4159,7 @@ def api_feedback():
         else:prefs["liked_categories"][cat]=max(0,prefs["liked_categories"].get(cat,5)-1)
         conn.execute("UPDATE user_profile SET preferences=?,updated_at=? WHERE id=1",[json.dumps(prefs,ensure_ascii=False),datetime.now().isoformat()])
     conn.commit();conn.close()
+    trigger_personalize()  # 好みが変わったので総合スコアを再計算
     return jsonify({"status":"ok"})
 
 @app.route("/api/deep-dive", methods=["POST"])
@@ -3787,12 +4244,68 @@ def api_profile():
 @app.route("/api/stats")
 def api_stats():
     conn=get_db();r=lambda q:conn.execute(q).fetchone()["c"]
-    s={"total":r("SELECT COUNT(*)as c FROM articles"),"processed":r("SELECT COUNT(*)as c FROM articles WHERE ai_summary IS NOT NULL"),"liked":r("SELECT COUNT(*)as c FROM articles WHERE feedback='like'"),"disliked":r("SELECT COUNT(*)as c FROM articles WHERE feedback='dislike'"),"important":r("SELECT COUNT(*)as c FROM articles WHERE is_important_news=1")}
+    s={"total":r("SELECT COUNT(*)as c FROM articles"),"processed":r("SELECT COUNT(*)as c FROM articles WHERE ai_summary IS NOT NULL"),"liked":r("SELECT COUNT(*)as c FROM articles WHERE feedback='like'"),"disliked":r("SELECT COUNT(*)as c FROM articles WHERE feedback='dislike'"),"important":r("SELECT COUNT(*)as c FROM articles WHERE is_important_news=1"),
+       "embedded":r("SELECT COUNT(*)as c FROM articles WHERE embedding IS NOT NULL"),
+       "duplicates":r("SELECT COUNT(*)as c FROM articles WHERE dup_of IS NOT NULL AND dup_of!=''")}
     conn.close();return jsonify(s)
 
 @app.route("/api/scheduler")
 def api_scheduler():
     return jsonify(scheduler_status)
+
+@app.route("/api/personalize/recompute", methods=["POST"])
+def api_personalize_recompute():
+    trigger_personalize()
+    return jsonify({"status":"started", **pers_status})
+
+@app.route("/api/embeddings/backfill", methods=["POST"])
+def api_embed_backfill():
+    trigger_embed_backfill()
+    return jsonify({"status":"started", **embed_status})
+
+@app.route("/api/trends")
+def api_trends():
+    """エンティティ言及の時系列から急上昇トピック(兆し)を検出する。
+    直近 days 日 vs その前 days 日 を比較し、増加が大きい順に返す。"""
+    lang = request.args.get("language", get_setting("language","ja"))
+    days = max(1, min(int(request.args.get("days", 3)), 30))
+    limit = min(int(request.args.get("limit", 12)), 40)
+    now = datetime.now()
+    recent_cut = (now - timedelta(days=days)).isoformat()
+    prev_cut = (now - timedelta(days=days*2)).isoformat()
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT e.id, e.canonical_name, e.type, "
+        "  SUM(CASE WHEN a.fetched_at >= ? THEN 1 ELSE 0 END) AS recent, "
+        "  SUM(CASE WHEN a.fetched_at >= ? AND a.fetched_at < ? THEN 1 ELSE 0 END) AS prev "
+        "FROM wiki_entity_articles wea "
+        "JOIN wiki_entities e ON e.id = wea.entity_id "
+        "JOIN articles a ON a.id = wea.article_id "
+        "WHERE e.archived=0 AND a.language=? AND a.fetched_at >= ? "
+        "GROUP BY e.id "
+        "HAVING recent >= 2 "
+        "ORDER BY (recent - prev) DESC, recent DESC LIMIT ?",
+        [recent_cut, prev_cut, recent_cut, lang, prev_cut, limit]
+    ).fetchall()
+    trends = []
+    for r in rows:
+        recent, prev = r["recent"] or 0, r["prev"] or 0
+        # 代表的な直近記事を数件添える
+        arts = conn.execute(
+            "SELECT a.id, a.title FROM wiki_entity_articles wea "
+            "JOIN articles a ON a.id=wea.article_id "
+            "WHERE wea.entity_id=? AND a.fetched_at >= ? "
+            "AND (a.dup_of IS NULL OR a.dup_of='') "
+            "ORDER BY a.fetched_at DESC LIMIT 3", [r["id"], recent_cut]
+        ).fetchall()
+        trends.append({
+            "id": r["id"], "name": r["canonical_name"], "type": r["type"],
+            "recent": recent, "prev": prev, "delta": recent - prev,
+            "emerging": prev == 0,  # 新規に浮上したトピック
+            "articles": [{"id": a["id"], "title": a["title"]} for a in arts],
+        })
+    conn.close()
+    return jsonify({"trends": trends, "days": days})
 
 @app.route("/api/graph")
 def api_graph():
@@ -3856,8 +4369,8 @@ def api_graph_cluster():
     lang = request.args.get("language", get_setting("language","ja"))
     axis = request.args.get("axis", "relevance")
     sort_by = request.args.get("sort", "score")
-    top_n = int(request.args.get("top", 5))
-    if top_n not in (3, 5, 10, 15): top_n = 5
+    top_n = int(request.args.get("top", 15))
+    if top_n not in (10, 15, 30): top_n = 15
     sat_per_hub = max(3, min(int(request.args.get("sat_per_hub", 6)), 12))
 
     score_col = "importance_score" if axis == "importance" else "relevance_score"
