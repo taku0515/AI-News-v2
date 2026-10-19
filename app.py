@@ -7,6 +7,7 @@ AI News Curator v4 — カテゴリ・ソース追加対応
 """
 
 import sqlite3, json, re, hashlib, threading, time as _time, queue, secrets, struct
+import os, sys, subprocess
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, jsonify, request, Response, session, redirect
@@ -177,7 +178,8 @@ def init_db():
                 "auto_fetch_categories":json.dumps(["tech","business"]),
                 "auto_fetch_languages":json.dumps(["ja"]),"ai_process_limit":"50",
                 "wiki_enabled":"true","wiki_max_entities":"800",
-                "embed_enabled":"true","embed_model":"nomic-embed-text","dup_threshold":"0.86"}.items():
+                "embed_enabled":"true","embed_model":"nomic-embed-text","dup_threshold":"0.86",
+                "gb10_yield_enabled":"true"}.items():
         conn.execute("INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)",[k,v])
     # Auth: secret key (生成済みでなければ新規生成)
     if not conn.execute("SELECT value FROM settings WHERE key='secret_key'").fetchone():
@@ -226,16 +228,97 @@ def get_all_categories(conn=None):
     if not own: conn.close()
     return rows
 
+# ─── GB10 の譲り合い（AIアニメ制作システムが優先。2026-10-19 社長決定） ─────────
+# GB10 の Ollama は AIアニメ制作システムの動画づくり（夜間実行係）と同じ機械で動いている。動画が GB10 の GPU を使っている間に
+# 要約を頼むと、モデルの読み込み・生成と動画の 14B が重なって GB10 が固まる（2026-10-17 夜、実際に固まり休みの間止まった）。
+# 動画側が立てる札を `anime.py night busy` で確かめ、立っている間は GB10 に頼まない:
+#   - 裏で動く要約・埋め込み・Wiki（ワーカー）は空くまで待つ（社長決定「GB10 が空くまで待つ」。質は gemma4:26b のまま）
+#   - 画面からの操作（深掘り・チャット等）は待たせず、このPCの Ollama（fallback）で答える
+# 札を確かめられない（GB10 に届かない等）ときは GB10 を使わない（優先は動画。分からないまま GB10 を使わない）。裏のワーカーは
+# GB10_UNKNOWN_MAX_SEC までは待ち、それより長く確かめられなければ、これまでどおりこのPCの Ollama で続ける（無期限に止めない）。
+# anime.py が無い・設定 gb10_yield_enabled が "true" でないときは確かめない（これまでどおり）。
+ANIME_CLI = r"C:\AI\work\HOME\AIアニメ制作システム\anime.py"
+GB10_CHECK_SEC = 20    # 確かめた結果を使い回す秒数（anime.py 側は15秒。動画側は札を立ててから45秒は外さない）
+GB10_WAIT_SEC = 120    # 待つ間に確かめ直す間隔
+GB10_UNKNOWN_MAX_SEC = 600  # 確かめられない状態がこれだけ続いたら、裏のワーカーも GB10 を使わずに次の Ollama へ
+_gb10_gate = {"at": None, "busy": False, "reason": "", "unknown_since": None}
+_gb10_lock = threading.Lock()
+_bg = threading.local()  # 裏で動くワーカーの印（wait=True なら GB10 が空くまで待ってよい）
+
+def gb10_busy():
+    """(動画が GB10 を使っているか True/False・確かめられなければ None, 説明)。確かめている最中に別のスレッドから呼ばれたら、
+    前の結果（無ければ None）。"""
+    if get_setting("gb10_yield_enabled", "true") != "true" or not os.path.isfile(ANIME_CLI):
+        return False, ""
+    if not _gb10_lock.acquire(blocking=False):
+        g = _gb10_gate
+        return (g["busy"], g["reason"]) if g["at"] is not None else (None, "GB10 の空きを確かめています")
+    try:
+        now = _time.monotonic()
+        if _gb10_gate["at"] is not None and now - _gb10_gate["at"] < GB10_CHECK_SEC:
+            return _gb10_gate["busy"], _gb10_gate["reason"]
+        busy, reason = None, "GB10 の空きを確かめられません"
+        try:
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            exe = sys.executable
+            if os.path.basename(exe).lower() == "pythonw.exe" and os.path.isfile(os.path.join(os.path.dirname(exe), "python.exe")):
+                exe = os.path.join(os.path.dirname(exe), "python.exe")  # 答えの1行を確実に読む（窓は CREATE_NO_WINDOW で出さない）
+            r = subprocess.run([exe, ANIME_CLI, "night", "busy"], capture_output=True, timeout=90,
+                               stdin=subprocess.DEVNULL, cwd=os.path.dirname(ANIME_CLI), **kw)
+            lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
+            d = json.loads(lines[-1]) if lines else {}
+            if isinstance(d, dict) and isinstance(d.get("busy"), bool):
+                busy, reason = d["busy"], str(d.get("reason") or "")[:200]
+            elif isinstance(d, dict):
+                reason = f"GB10 の空きを確かめられません: {str(d.get('error') or '')[:150]}"
+        except Exception as e:
+            reason = f"GB10 の空きを確かめられません: {type(e).__name__}"
+        now = _time.monotonic()
+        unknown_since = (_gb10_gate["unknown_since"] or now) if busy is None else None
+        _gb10_gate.update(at=now, busy=busy, reason=reason, unknown_since=unknown_since)
+        return busy, reason
+    finally:
+        _gb10_lock.release()
+
+def _gb10_unknown_too_long():
+    since = _gb10_gate.get("unknown_since")
+    return since is not None and _time.monotonic() - since >= GB10_UNKNOWN_MAX_SEC
+
+def gb10_turn(url):
+    """url（GB10 の Ollama）を今使ってよいか。GB10 以外の url は常に True。動画が使っている間、裏のワーカーは空くまで待って
+    True、画面からの操作は False（次の Ollama＝このPC へ）。確かめられない状態が GB10_UNKNOWN_MAX_SEC 続いたら、裏のワーカーも
+    False（これまでどおりこのPCの Ollama で続ける）。待つのはトランザクションの外だけ（呼ぶ側が先に commit する）。"""
+    if url != get_setting("ollama_url", "http://gb10:11434"):
+        return True
+    busy, reason = gb10_busy()
+    if busy is False:
+        return True
+    if not getattr(_bg, "wait", False) or (busy is None and _gb10_unknown_too_long()):
+        return False
+    print(f"[GB10] {'動画づくりが GB10 を使っているため' if busy else 'GB10 の空きを確かめられないため'}、待ちます（{reason}）", flush=True)
+    while busy is not False:
+        _time.sleep(GB10_WAIT_SEC)
+        busy, reason = gb10_busy()
+        if busy is None and _gb10_unknown_too_long():
+            print(f"[GB10] {GB10_UNKNOWN_MAX_SEC // 60}分確かめられないため、このPCの Ollama で続けます（{reason}）", flush=True)
+            return False
+    print("[GB10] 空いたので続けます", flush=True)
+    return True
+
 # ─── Ollama ────────────────────────────────────────────────────
 def ollama_generate(prompt, max_retries=2):
-    # GB10(primary)優先 → 停止時はローカル(fallback)へ自動切替。
+    # GB10(primary)優先 → 停止時はローカル(fallback)へ自動切替。動画が GB10 を使っている間は gb10_turn に従う
     primary  = (get_setting("ollama_url","http://gb10:11434"), get_setting("ollama_model","gemma4:26b"))
     fallback = (get_setting("ollama_fallback_url","http://localhost:11434"),
                 get_setting("ollama_fallback_model","llama3.1:8b"))
     hosts = [primary] + ([fallback] if fallback != primary else [])
     last = "[AI応答なし]"
     for (url, model) in hosts:
+        if not gb10_turn(url):
+            continue  # 画面からの操作: 動画が GB10 を使っているので、このPCの Ollama で答える
         for attempt in range(max_retries):
+            if attempt and not gb10_turn(url):
+                break  # やり直しの前にも確かめる（その間に動画が使い始めたら GB10 に頼まない）
             try:
                 payload = {"model": model, "prompt": prompt, "stream": False}
                 # gpt-oss / qwen3 系は reasoning(think)で可視出力が空/汚れるため抑制。
@@ -263,6 +346,8 @@ def ollama_embed(text):
     for url in hosts:
         if url in seen: continue
         seen.add(url)
+        if not gb10_turn(url):
+            continue  # 画面からの検索: 動画が GB10 を使っているので、このPCの Ollama で埋め込む
         try:
             resp = requests.post(f"{url}/api/embeddings",
                                  json={"model": model, "prompt": text[:2000]}, timeout=60)
@@ -1162,6 +1247,7 @@ def process_unscored_articles(limit=10):
         imp = 1 if sc["importance"]>=70 else 0
         conn.execute("UPDATE articles SET ai_summary=?,relevance_score=?,importance_score=?,combined_score=?,is_important_news=? WHERE id=?",
             [ai_sum,sc["relevance"],sc["importance"],comb,imp,art["id"]])
+        conn.commit()  # 1件ずつ確定（次の Ollama で GB10 の空きを待つ間に、書き込みのロックを持ち続けない）
         # Wiki ingestionに渡せる成功記事のみ蓄積 (エラー文字列は除外)
         if ai_sum and not ai_sum.startswith("["):
             processed_ids.append(art["id"])
@@ -1170,8 +1256,11 @@ def process_unscored_articles(limit=10):
             if embed_enabled:
                 try:
                     vec = ollama_embed(article_embed_text(art["title"], ai_sum, art["summary"]))
-                    if vec: store_embedding(conn, art["id"], vec)
+                    if vec:
+                        store_embedding(conn, art["id"], vec)
+                        conn.commit()
                 except Exception as e:
+                    conn.rollback()  # 書きかけを戻す（次の記事で GB10 の空きを待つ間に、書き込みのロックを持ち続けない）
                     print(f"[Embed] {art['id']}: {str(e)[:80]}")
     conn.commit(); conn.close()
     # Wiki取り込みは別パスで実行 (失敗しても要約・スコアは失わない)
@@ -1194,6 +1283,7 @@ ai_worker_status = {"running":False,"processed_total":0,"last_processed":None}
 
 def ai_worker_loop():
     ai_worker_status["running"] = True
+    _bg.wait = True  # 裏の要約: 動画が GB10 を使っている間は空くまで待つ（gb10_turn）
     while True:
         try:
             _ai_queue.get(timeout=5)  # sentinel: just a trigger signal
@@ -1239,6 +1329,7 @@ wiki_backfill_status = {"running": False, "processed_total": 0, "last_started": 
 def wiki_backfill_worker_loop():
     """AI要約済みだが Wiki にまだ入っていない記事を小バッチで全件処理する。
     1件ずつ処理することでフロントからの進捗ポーリングがほぼリアルタイムに反映される。"""
+    _bg.wait = True  # 裏の Wiki 取り込み: 動画が GB10 を使っている間は空くまで待つ（gb10_turn）
     while True:
         try:
             _wiki_backfill_queue.get(timeout=5)
@@ -1300,12 +1391,14 @@ def backfill_embeddings(limit=30):
         vec = ollama_embed(article_embed_text(r["title"], r["ai_summary"], r["summary"]))
         if vec:
             store_embedding(conn, r["id"], vec); n += 1
+            conn.commit()  # 1件ずつ確定（次の埋め込みで GB10 の空きを待つ間に、書き込みのロックを持ち続けない）
         else:
             break  # 埋め込み取得失敗 (Ollama不通の可能性) → 暴走防止のため中断
     conn.commit(); conn.close()
     return n
 
 def embed_backfill_worker_loop():
+    _bg.wait = True  # 裏の埋め込み: 動画が GB10 を使っている間は空くまで待つ（gb10_turn）
     while True:
         try:
             _embed_queue.get(timeout=5)
@@ -4180,13 +4273,31 @@ def api_speculate():
     conn.execute("UPDATE articles SET speculation=? WHERE id=?",[r,aid]);conn.commit();conn.close()
     return jsonify({"speculation":r})
 
+SETTINGS_SECRET_KEYS = {"secret_key", "auth_password_hash"}  # 画面に返さない
+# 画面（設定）から書けるのはこれだけ（2026-10-19 監査 M1: 任意のキーを書けると、GB10 の譲り合い〔gb10_yield_enabled〕・
+# 送り先〔ollama_fallback_url〕・パスワードのハッシュ・セッションの鍵まで書き換えられた）。gb10_yield_enabled は DB を直接直す運用
+SETTINGS_WRITABLE = {"ollama_url", "ollama_model", "ai_process_limit", "auto_fetch_enabled", "auto_fetch_interval",
+                     "auto_fetch_categories", "auto_fetch_languages"}
+OLLAMA_URL_RE = re.compile(r"http://(gb10|localhost|127\.0\.0\.1):11434/?")
+
 @app.route("/api/settings", methods=["GET","POST"])
 def api_settings():
     conn=get_db()
     if request.method=="GET":
-        s={r["key"]:r["value"] for r in conn.execute("SELECT key,value FROM settings").fetchall()};conn.close();return jsonify(s)
-    for k,v in request.json.items():conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)",[k,v])
-    conn.commit();conn.close();return jsonify({"status":"ok"})
+        s={r["key"]:r["value"] for r in conn.execute("SELECT key,value FROM settings").fetchall()
+           if r["key"] not in SETTINGS_SECRET_KEYS};conn.close();return jsonify(s)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        conn.close(); return jsonify({"error": "JSON のオブジェクトで送ってください"}), 400
+    ignored = sorted(str(k)[:40] for k in body if k not in SETTINGS_WRITABLE)
+    for k,v in body.items():
+        if k not in SETTINGS_WRITABLE or not isinstance(v, (str, int, float)) or isinstance(v, bool):
+            continue
+        v = str(v)[:2000]
+        if k == "ollama_url" and not OLLAMA_URL_RE.fullmatch(v):
+            conn.close(); return jsonify({"error": "Ollama URL は http://gb10:11434 か http://localhost:11434 だけです"}), 400
+        conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)",[k,v])
+    conn.commit();conn.close();return jsonify({"status":"ok", **({"ignored": ignored} if ignored else {})})
 
 @app.route("/api/categories", methods=["GET","POST"])
 def api_categories():
@@ -4886,4 +4997,6 @@ if __name__=="__main__":
 """)
     import os as _os
     _port = int(_os.environ.get("PORT", 5001))
-    app.run(host="0.0.0.0",port=_port,debug=False,use_reloader=False)
+    # このPCの中だけで待ち受ける（2026-10-19 社長指示「社内ネットワークからは覗けないように」）。
+    # 携帯から使うときは記憶アプリと同じく Tailscale Serve で橋渡しする（0.0.0.0 に戻さない）
+    app.run(host="127.0.0.1",port=_port,debug=False,use_reloader=False)

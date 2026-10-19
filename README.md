@@ -44,8 +44,9 @@ python run.py
 ```
 
 ### 5. アクセス
-- PC: http://localhost:5000
-- 携帯（同じWiFi）: http://<PCのIPアドレス>:5000
+- PC: http://localhost:5001
+- 待ち受けはこのPCの中だけ（127.0.0.1）。同じWiFi・社内ネットワークからは開けない（2026-10-19）
+- 携帯: Tailscale Serve で橋渡しする（`tailscale serve --bg --https=<空きポート> http://127.0.0.1:5001`。Tailscale がオンの端末からだけ開ける）
 
 ### 6. 携帯のホーム画面に追加（PWA）
 1. 携帯のブラウザで上記URLにアクセス
