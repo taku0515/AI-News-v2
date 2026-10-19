@@ -4998,5 +4998,5 @@ if __name__=="__main__":
     import os as _os
     _port = int(_os.environ.get("PORT", 5001))
     # このPCの中だけで待ち受ける（2026-10-19 社長指示「社内ネットワークからは覗けないように」）。
-    # 携帯から使うときは記憶アプリと同じく Tailscale Serve で橋渡しする（0.0.0.0 に戻さない）
+    # 携帯からは Tailscale Serve の https://he-0754.tail58c80d.ts.net:8446 で開く（127.0.0.1:5001 への橋渡し。0.0.0.0 に戻さない）
     app.run(host="127.0.0.1",port=_port,debug=False,use_reloader=False)
