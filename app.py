@@ -349,11 +349,14 @@ def ollama_embed(text):
         if not gb10_turn(url):
             continue  # 画面からの検索: 動画が GB10 を使っているので、このPCの Ollama で埋め込む
         try:
-            resp = requests.post(f"{url}/api/embeddings",
-                                 json={"model": model, "prompt": text[:2000]}, timeout=60)
+            # /api/embed はモデルの文脈の長さを越える文を切り詰める（古い /api/embeddings は切り詰めずに HTTP 500。
+            # nomic-embed-text は 3000 字で埋め込めなかった。2026-10-29）。向きは同じで長さが1にそろう（前のは約22）
+            # ので、cosine はそのまま・平均を取る _centroid は1件ずつ長さをそろえてから足す
+            resp = requests.post(f"{url}/api/embed",
+                                 json={"model": model, "input": text[:2000]}, timeout=60)
             if resp.status_code == 200:
-                vec = resp.json().get("embedding")
-                if vec: return [float(x) for x in vec]
+                vecs = resp.json().get("embeddings") or []
+                if vecs and vecs[0]: return [float(x) for x in vecs[0]]
         except requests.exceptions.ConnectionError:
             continue  # このホストは不通 → 次へ
         except Exception as e:
@@ -398,6 +401,8 @@ def _centroid(conn, feedback, limit=200):
         "ORDER BY fetched_at DESC LIMIT ?", [feedback, limit]
     ).fetchall()
     vecs = [unpack_vec(r["embedding"]) for r in rows]
+    # 長さを1にそろえてから足す（/api/embeddings の頃の埋め込みは長さ約22・/api/embed からは1。そろえないと古いものばかり効く）
+    vecs = [[x/s for x in v] for v in vecs if (s := sum(x*x for x in v) ** 0.5) > 0]
     if not vecs: return None
     n = len(vecs[0]); acc = [0.0]*n
     for v in vecs:
