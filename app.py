@@ -228,8 +228,8 @@ def get_all_categories(conn=None):
     if not own: conn.close()
     return rows
 
-# ─── GB10 の譲り合い（AIアニメ制作システムが優先。2026-10-19 社長決定） ─────────
-# GB10 の Ollama は AIアニメ制作システムの動画づくり（夜間実行係）と同じ機械で動いている。動画が GB10 の GPU を使っている間に
+# ─── GB10 の譲り合い（AI動画制作システムが優先。2026-10-19 社長決定） ─────────
+# GB10 の Ollama は AI動画制作システムの動画づくり（夜間実行係）と同じ機械で動いている。動画が GB10 の GPU を使っている間に
 # 要約を頼むと、モデルの読み込み・生成と動画の 14B が重なって GB10 が固まる（2026-10-17 夜、実際に固まり休みの間止まった）。
 # 動画側が立てる札を `anime.py night busy` で確かめ、立っている間は GB10 に頼まない:
 #   - 裏で動く要約・埋め込み・Wiki（ワーカー）は空くまで待つ（社長決定「GB10 が空くまで待つ」。質は gemma4:26b のまま）
@@ -237,7 +237,7 @@ def get_all_categories(conn=None):
 # 札を確かめられない（GB10 に届かない等）ときは GB10 を使わない（優先は動画。分からないまま GB10 を使わない）。裏のワーカーは
 # GB10_UNKNOWN_MAX_SEC までは待ち、それより長く確かめられなければ、これまでどおりこのPCの Ollama で続ける（無期限に止めない）。
 # anime.py が無い・設定 gb10_yield_enabled が "true" でないときは確かめない（これまでどおり）。
-ANIME_CLI = r"C:\AI\work\HOME\AIアニメ制作システム\anime.py"
+ANIME_CLI = r"C:\AI\work\HOME\AI動画制作システム\anime.py"
 GB10_CHECK_SEC = 20    # 確かめた結果を使い回す秒数（anime.py 側は15秒。動画側は札を立ててから45秒は外さない）
 GB10_WAIT_SEC = 120    # 待つ間に確かめ直す間隔
 GB10_UNKNOWN_MAX_SEC = 600  # 確かめられない状態がこれだけ続いたら、裏のワーカーも GB10 を使わずに次の Ollama へ
